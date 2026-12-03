@@ -13,6 +13,8 @@
     form: "#labelForm",
     timer: "#expirationTimer",
     cooldown: "#submitCooldownShield",
+    expirationModal: "#expirationModal",
+    expirationOk: "#expirationModalOkBtn",
   };
 
   function isAnnotationPage() {
@@ -163,6 +165,31 @@
     return { ok: true };
   }
 
+  function isExpirationModalVisible() {
+    const modal = document.querySelector(SELECTORS.expirationModal);
+    if (!modal) {
+      // Fallback: title text only
+      return Boolean(
+        [...document.querySelectorAll(".modal-title")].some((el) =>
+          /Task Expired/i.test(textOf(el))
+        )
+      );
+    }
+    if (modal.classList.contains("show")) return true;
+    if (modal.getAttribute("aria-hidden") === "false") return true;
+    const style = getComputedStyle(modal);
+    return style.display !== "none" && style.visibility !== "hidden";
+  }
+
+  function dismissExpirationModal() {
+    const okBtn =
+      document.querySelector(SELECTORS.expirationOk) ||
+      document.querySelector("#expirationModalOkBtn");
+    if (!okBtn) return { ok: false, reason: "expiration OK button missing" };
+    okBtn.click();
+    return { ok: true };
+  }
+
   function getTimerInfo() {
     const text = textOf(document.querySelector(SELECTORS.timer));
     // "The task expires in 6 minutes and 43 seconds."
@@ -170,32 +197,45 @@
     const sec = text.match(/(\d+)\s*second/i);
     const minutes = min ? Number(min[1]) : 0;
     const seconds = sec ? Number(sec[1]) : 0;
+    const modalVisible = isExpirationModalVisible();
     return {
       text,
       remainingMs: (minutes * 60 + seconds) * 1000,
-      expired:
-        /expired/i.test(text) ||
-        Boolean(document.querySelector(".modal-title")?.textContent?.match(/Task Expired/i)),
+      expired: modalVisible || /expired/i.test(text) || remainingIsZero(minutes, seconds, text),
+      modalVisible,
     };
+  }
+
+  function remainingIsZero(minutes, seconds, text) {
+    if (!text) return false;
+    return minutes === 0 && seconds === 0 && /expire/i.test(text);
   }
 
   async function waitUntilTaskChanges(previousFingerprint, timeoutMs = 16 * 60 * 1000) {
     const start = Date.now();
+    let dismissedExpire = false;
     while (Date.now() - start < timeoutMs) {
+      // After OK, page often reloads — treat navigation / new fingerprint as success
       if (!isAnnotationPage()) {
+        // Brief grace: reload may be in progress after OK click
+        if (dismissedExpire) {
+          await sleep(1500);
+          if (isAnnotationPage()) {
+            const fp = taskFingerprint();
+            if (fp && fp !== previousFingerprint) {
+              return { ok: true, fingerprint: fp, waitedMs: Date.now() - start, via: "reload" };
+            }
+          }
+        }
         return { ok: false, reason: "left annotation page", url: location.href };
       }
       const fp = taskFingerprint();
       if (fp && fp !== previousFingerprint) {
         return { ok: true, fingerprint: fp, waitedMs: Date.now() - start };
       }
-      const timer = getTimerInfo();
-      if (timer.expired) {
-        // Click OK on expired modal if present
-        const okBtn = [...document.querySelectorAll("button")].find((b) =>
-          /^ok$/i.test(b.textContent.trim())
-        );
-        okBtn?.click();
+      if (isExpirationModalVisible()) {
+        const dismissed = dismissExpirationModal();
+        if (dismissed.ok) dismissedExpire = true;
       }
       await sleep(2000);
     }
@@ -233,6 +273,11 @@
           return submitSelection();
         case "ANNOTATION_TIMER":
           return { ok: true, ...getTimerInfo() };
+        case "ANNOTATION_DISMISS_EXPIRE":
+          if (!isExpirationModalVisible()) {
+            return { ok: true, dismissed: false, reason: "modal not visible" };
+          }
+          return { ...dismissExpirationModal(), dismissed: true };
         case "ANNOTATION_WAIT_NEXT":
           return waitUntilTaskChanges(payload?.fingerprint, payload?.timeoutMs);
         case "ANNOTATION_HIT_STATUS":

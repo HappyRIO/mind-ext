@@ -118,14 +118,65 @@ async function sendToTab(tabId, type, payload) {
   try {
     return await chrome.tabs.sendMessage(tabId, { type, payload });
   } catch (err) {
-    // Try injecting content script once
+    // Page may be mid-reload after Task Expired OK — retry inject briefly
     const files =
       type.startsWith("CHATGPT_")
         ? ["content/chatgpt.js"]
         : ["content/annotation.js"];
-    await chrome.scripting.executeScript({ target: { tabId }, files });
-    return await chrome.tabs.sendMessage(tabId, { type, payload });
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        await chrome.scripting.executeScript({ target: { tabId }, files });
+        return await chrome.tabs.sendMessage(tabId, { type, payload });
+      } catch {
+        await sleep(750);
+      }
+    }
+    throw err;
   }
+}
+
+/**
+ * Poll for next annotation task from the background so a page reload
+ * after #expirationModalOkBtn does not kill a long content-script await.
+ */
+async function waitForNextAnnotationTask(tabId, previousFingerprint, timeoutMs) {
+  const start = Date.now();
+  let clickedOk = false;
+
+  while (Date.now() - start < timeoutMs) {
+    assertRunning();
+    try {
+      const fpRes = await sendToTab(tabId, "ANNOTATION_FINGERPRINT");
+      if (fpRes?.ok && fpRes.isAnnotationPage && fpRes.fingerprint) {
+        if (fpRes.fingerprint !== previousFingerprint) {
+          return {
+            ok: true,
+            fingerprint: fpRes.fingerprint,
+            waitedMs: Date.now() - start,
+            clickedOk,
+          };
+        }
+      }
+
+      const dismissed = await sendToTab(tabId, "ANNOTATION_DISMISS_EXPIRE");
+      if (dismissed?.dismissed) {
+        clickedOk = true;
+        log('Clicked Task Expired "OK" (#expirationModalOkBtn) — waiting for reload…');
+        await sleep(2000);
+        continue;
+      }
+    } catch (err) {
+      // Expected during reload after OK
+      if (clickedOk) {
+        await sleep(1500);
+        continue;
+      }
+      log(`Wait-next probe: ${err?.message || err}`, "warn");
+    }
+    await sleep(2000);
+  }
+
+  return { ok: false, reason: "timeout waiting for next task" };
 }
 
 async function findAnnotationTab() {
@@ -319,10 +370,11 @@ async function runOneTask() {
   if (isExtraLow(parsed.confidence)) {
     log("Confidence Extra Low → skip selection, wait for task expiry", "warn");
     setPhase("skip_expire", "Extra Low: waiting for task to expire / next pair…");
-    const wait = await sendToTab(annId, "ANNOTATION_WAIT_NEXT", {
-      fingerprint: extract.fingerprint,
-      timeoutMs: 16 * 60 * 1000,
-    });
+    const wait = await waitForNextAnnotationTask(
+      annId,
+      extract.fingerprint,
+      16 * 60 * 1000
+    );
     if (!wait?.ok) throw new Error(wait?.reason || "expire wait failed");
     log("New task appeared after Extra Low skip");
     return { skipped: true };
@@ -355,16 +407,17 @@ async function runOneTask() {
   if (!sub?.ok) throw new Error(sub?.reason || "submit failed");
   log("Submitted");
 
-  // Wait for next task or hit end
+  // Wait for next task or hit end (background poll survives expire-modal reload)
   setPhase("next", "Waiting for next task…");
-  const next = await sendToTab(annId, "ANNOTATION_WAIT_NEXT", {
-    fingerprint: fpBefore,
-    timeoutMs: 120000,
-  });
+  const next = await waitForNextAnnotationTask(annId, fpBefore, 120000);
 
   if (!next?.ok) {
-    const hit = await sendToTab(annId, "ANNOTATION_HIT_STATUS");
-    if (hit?.hitLikelyComplete || !hit?.ok) {
+    try {
+      const hit = await sendToTab(annId, "ANNOTATION_HIT_STATUS");
+      if (hit?.hitLikelyComplete || !hit?.ok) {
+        return { hitComplete: true };
+      }
+    } catch {
       return { hitComplete: true };
     }
     throw new Error(next?.reason || "next task not detected");
