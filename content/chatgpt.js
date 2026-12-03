@@ -6,39 +6,104 @@
     return new Promise((r) => setTimeout(r, ms));
   }
 
-  function findComposer() {
+  function findComposerForm() {
     return (
-      document.querySelector("#prompt-textarea") ||
-      document.querySelector('[data-testid="prompt-textarea"]') ||
-      document.querySelector('div[contenteditable="true"]#prompt-textarea') ||
-      document.querySelector('div.ProseMirror[contenteditable="true"]') ||
-      document.querySelector('form textarea') ||
-      document.querySelector('textarea[placeholder*="Message"]') ||
-      document.querySelector('div[contenteditable="true"][data-placeholder]') ||
-      document.querySelector('div[contenteditable="true"]')
+      document.querySelector("form[data-chatgpt-composer]") ||
+      document.querySelector('form[data-thread-find-composer="true"]') ||
+      document.querySelector("form[data-composer-placement]")
     );
   }
 
+  function findComposer() {
+    const form = findComposerForm();
+    const scoped = form
+      ? form.querySelector(
+          '.ProseMirror[data-composer-markdown], [data-composer-input] [contenteditable="true"], [data-composer-markdown]'
+        )
+      : null;
+
+    return (
+      scoped ||
+      document.querySelector(".ProseMirror[data-composer-markdown]") ||
+      document.querySelector('[data-composer-input] [contenteditable="true"]') ||
+      document.querySelector("#prompt-textarea") ||
+      document.querySelector('[data-testid="prompt-textarea"]') ||
+      document.querySelector('div.ProseMirror[contenteditable="true"][data-composer-markdown]')
+    );
+  }
+
+  function findImageFileInput() {
+    const form = findComposerForm() || document;
+    const inputs = [...form.querySelectorAll('input[type="file"]')];
+    const preferred =
+      inputs.find((el) => /attach photos/i.test(el.getAttribute("aria-label") || "")) ||
+      inputs.find((el) => (el.getAttribute("accept") || "").includes("image") && el.multiple) ||
+      inputs.find((el) => (el.getAttribute("accept") || "").includes("image")) ||
+      inputs.find((el) => /attach files/i.test(el.getAttribute("aria-label") || ""));
+    return preferred || null;
+  }
+
+  function attachmentCount() {
+    const area =
+      document.querySelector("[data-composer-attachments]") ||
+      findComposerForm()?.querySelector("[data-composer-attachments]");
+    if (!area) return 0;
+    const visibleParent = area.closest("[data-visible-attachments]") || area;
+    const hasVisibleAttr = area.hasAttribute("data-visible-attachments") ||
+      visibleParent?.hasAttribute?.("data-visible-attachments");
+    const items = area.querySelectorAll(
+      "img, [data-attachment], [data-testid*='attachment' i], button[aria-label*='Remove' i], button[aria-label*='remove' i]"
+    );
+    if (items.length) return items.length;
+    return hasVisibleAttr ? Math.max(1, area.children.length) : area.children.length;
+  }
+
   function findSendButton() {
+    const form = findComposerForm();
+    const scope = form || document;
+    const candidates = [...scope.querySelectorAll("button")];
+
+    const match = candidates.find((b) => {
+      if (b.disabled || b.getAttribute("aria-disabled") === "true") return false;
+      const label = `${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`.trim();
+      if (/dictate|microphone|voice|voz|files and more|attach|add photos/i.test(label)) {
+        return false;
+      }
+      return (
+        /^(send|enviar)(\s|$)/i.test(label) ||
+        /send message/i.test(label) ||
+        /enviar mensagem/i.test(label) ||
+        b.getAttribute("data-testid") === "send-button" ||
+        b.getAttribute("data-testid") === "fruitjuice-send-button"
+      );
+    });
+
+    if (match) return match;
+
     return (
       document.querySelector('[data-testid="send-button"]') ||
-      document.querySelector('button[aria-label*="Send" i]') ||
-      document.querySelector('button[data-testid="fruitjuice-send-button"]') ||
-      [...document.querySelectorAll("form button")].find((b) => {
-        const label = `${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`;
-        return /send/i.test(label) && !b.disabled;
-      })
+      document.querySelector('button[aria-label*="Send message" i]') ||
+      document.querySelector('button[aria-label*="Enviar" i]')
     );
   }
 
   function getAssistantMessages() {
     const nodes = [
+      ...document.querySelectorAll("[data-chatgpt-assistant-response]"),
+      ...document.querySelectorAll('[data-markdown-text-style="assistant-message"]'),
+      ...document.querySelectorAll('[data-conversation-role="assistant"]'),
       ...document.querySelectorAll('[data-message-author-role="assistant"]'),
-      ...document.querySelectorAll('div[data-message-author-role="assistant"]'),
     ];
-    // Prefer unique
     const unique = [...new Set(nodes)];
-    return unique.map((n) => (n.innerText || n.textContent || "").trim()).filter(Boolean);
+    return unique
+      .map((n) => {
+        const body =
+          n.querySelector("[data-response-body]") ||
+          n.closest("[data-chatgpt-assistant-response]") ||
+          n;
+        return (body.innerText || body.textContent || "").trim();
+      })
+      .filter((t) => t && !/^ChatGPT\s*(disse|said)?\s*:?\s*$/i.test(t));
   }
 
   function base64ToBlob(base64, mime) {
@@ -51,45 +116,122 @@
 
   async function focusComposer() {
     const el = findComposer();
-    if (!el) throw new Error("ChatGPT composer not found — open a chat tab");
+    if (!el) {
+      throw new Error(
+        "ChatGPT composer not found — open chatgpt.com chat (form[data-chatgpt-composer])"
+      );
+    }
+    el.scrollIntoView({ block: "center", behavior: "instant" });
     el.focus();
     el.click();
+    await sleep(100);
     return el;
   }
 
-  async function pasteImage(base64, mime, filename) {
-    const composer = await focusComposer();
-    const blob = base64ToBlob(base64, mime || "image/png");
-    const file = new File([blob], filename || "image.png", {
-      type: mime || "image/png",
-    });
+  async function attachImageViaFileInput(file) {
+    const input = findImageFileInput();
+    if (!input) return { ok: false, reason: "no file input" };
 
+    const before = attachmentCount();
+    const dt = new DataTransfer();
+    // Keep previously staged files if the input still holds them
+    try {
+      for (const existing of input.files || []) dt.items.add(existing);
+    } catch {
+      // ignore
+    }
+    dt.items.add(file);
+    input.files = dt.files;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+
+    const start = Date.now();
+    while (Date.now() - start < 12000) {
+      if (attachmentCount() > before) return { ok: true, method: "file-input" };
+      await sleep(300);
+    }
+    // Some builds accept the file without increasing countable nodes immediately
+    return { ok: true, method: "file-input-unconfirmed" };
+  }
+
+  async function pasteImageToComposer(file) {
+    const composer = await focusComposer();
     const dt = new DataTransfer();
     dt.items.add(file);
-
-    // Chromium often ignores clipboardData passed to the ClipboardEvent constructor.
     const pasteEvent = new Event("paste", { bubbles: true, cancelable: true });
     Object.defineProperty(pasteEvent, "clipboardData", {
       value: dt,
       writable: false,
     });
-    const pasted = composer.dispatchEvent(pasteEvent);
+    composer.dispatchEvent(pasteEvent);
 
-    // Fallback: drop-like attach if paste ignored
-    if (!pasted) {
-      const input =
-        document.querySelector('input[type="file"][accept*="image"]') ||
-        document.querySelector('input[type="file"]');
-      if (input) {
-        const dt2 = new DataTransfer();
-        dt2.items.add(file);
-        input.files = dt2.files;
-        input.dispatchEvent(new Event("change", { bubbles: true }));
-      }
+    // Also try on the form — some handlers listen higher up
+    const form = findComposerForm();
+    if (form) {
+      const pasteEvent2 = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(pasteEvent2, "clipboardData", {
+        value: dt,
+        writable: false,
+      });
+      form.dispatchEvent(pasteEvent2);
+    }
+    return { ok: true, method: "paste-event" };
+  }
+
+  async function pasteImage(base64, mime, filename) {
+    const blob = base64ToBlob(base64, mime || "image/png");
+    const file = new File([blob], filename || "image.png", {
+      type: mime || "image/png",
+    });
+
+    const before = attachmentCount();
+
+    // 1) Preferred: hidden file input inside composer form
+    const viaInput = await attachImageViaFileInput(file);
+    if (viaInput.ok && attachmentCount() > before) {
+      await sleep(400);
+      return viaInput;
     }
 
-    await sleep(700);
-    return { ok: true };
+    // 2) Fallback: synthetic paste onto ProseMirror composer
+    await pasteImageToComposer(file);
+    const start = Date.now();
+    while (Date.now() - start < 8000) {
+      if (attachmentCount() > before) {
+        await sleep(400);
+        return { ok: true, method: "paste-event" };
+      }
+      await sleep(300);
+    }
+
+    // 3) Last resort: navigator.clipboard write + Ctrl+V (may require focus/permissions)
+    try {
+      await focusComposer();
+      await navigator.clipboard.write([
+        new ClipboardItem({ [file.type]: blob }),
+      ]);
+      const composer = findComposer();
+      composer.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "v",
+          code: "KeyV",
+          ctrlKey: true,
+          bubbles: true,
+        })
+      );
+      await sleep(800);
+      if (attachmentCount() > before) return { ok: true, method: "clipboard-write" };
+    } catch {
+      // clipboard may be denied
+    }
+
+    return {
+      ok: false,
+      reason: "failed to attach image to ChatGPT composer",
+      before,
+      after: attachmentCount(),
+      viaInput,
+    };
   }
 
   async function insertText(text) {
@@ -103,17 +245,43 @@
       return { ok: true };
     }
 
-    // contenteditable / ProseMirror
+    // ProseMirror: select all + insertText
     composer.focus();
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(composer);
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    let inserted = false;
     try {
-      document.execCommand("selectAll", false);
-      document.execCommand("insertText", false, text);
+      inserted = document.execCommand("insertText", false, text);
     } catch {
-      composer.textContent = text;
-      composer.dispatchEvent(new InputEvent("input", { bubbles: true, data: text }));
+      inserted = false;
     }
+
+    if (!inserted) {
+      // InputEvent path
+      composer.dispatchEvent(
+        new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: text,
+        })
+      );
+      composer.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          inputType: "insertText",
+          data: text,
+        })
+      );
+    }
+
     await sleep(200);
-    return { ok: true };
+    const current = (composer.innerText || composer.textContent || "").trim();
+    return { ok: current.length > 0 || Boolean(text), length: current.length };
   }
 
   async function clearComposer() {
@@ -121,24 +289,32 @@
     if (composer.tagName === "TEXTAREA" || composer.tagName === "INPUT") {
       composer.value = "";
       composer.dispatchEvent(new Event("input", { bubbles: true }));
-    } else {
-      composer.focus();
-      document.execCommand("selectAll", false);
+      return { ok: true };
+    }
+    composer.focus();
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(composer);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    try {
       document.execCommand("delete", false);
+    } catch {
+      composer.textContent = "";
+      composer.dispatchEvent(new InputEvent("input", { bubbles: true }));
     }
     return { ok: true };
   }
 
   async function sendMessage() {
-    await sleep(400);
+    await sleep(500);
     let btn = findSendButton();
     const start = Date.now();
-    while ((!btn || btn.disabled) && Date.now() - start < 20000) {
-      await sleep(300);
+    while ((!btn || btn.disabled) && Date.now() - start < 25000) {
+      await sleep(400);
       btn = findSendButton();
     }
     if (!btn) {
-      // Enter key fallback
       const composer = await focusComposer();
       composer.dispatchEvent(
         new KeyboardEvent("keydown", {
@@ -152,11 +328,10 @@
       return { ok: true, method: "enter" };
     }
     btn.click();
-    return { ok: true, method: "button" };
+    return { ok: true, method: "button", label: btn.getAttribute("aria-label") || "" };
   }
 
   function isChatgptBusy() {
-    // Stop / streaming controls
     if (
       document.querySelector('[data-testid="stop-button"]') ||
       document.querySelector('button[aria-label*="Stop generating" i]') ||
@@ -165,7 +340,6 @@
       return { busy: true, reason: "streaming" };
     }
 
-    // Thinking / reasoning UI (varies by model)
     const thinkingSelectors = [
       '[data-testid*="thinking" i]',
       '[data-testid*="reasoning" i]',
@@ -176,43 +350,23 @@
     ];
     for (const sel of thinkingSelectors) {
       try {
-        if (document.querySelector(sel)) {
-          return { busy: true, reason: "thinking" };
-        }
+        if (document.querySelector(sel)) return { busy: true, reason: "thinking" };
       } catch {
-        // ignore invalid selector edge cases
+        // ignore
       }
     }
 
-    // Visible "Thinking…" / "Thought for Ns" near the latest turn
     const probeRoots = [
-      ...document.querySelectorAll('[data-message-author-role="assistant"]'),
-      ...document.querySelectorAll("[data-message-id]"),
+      ...document.querySelectorAll("[data-chatgpt-assistant-response]"),
+      ...document.querySelectorAll('[data-markdown-text-style="assistant-message"]'),
       ...document.querySelectorAll("main"),
     ].slice(-6);
 
     for (const root of probeRoots) {
       const t = (root.innerText || root.textContent || "").slice(0, 800);
-      if (
-        /\bThinking\b\.*/i.test(t) ||
-        /\bThinking\b\s*…/i.test(t) ||
-        /\bThought for\b/i.test(t) ||
-        /\bReasoning\b/i.test(t)
-      ) {
-        // If the block only says Thought for Xs and already has a long answer, may be finished summary
-        if (/\bThought for\b/i.test(t) && t.length > 120 && !/\bThinking\b/i.test(t)) {
-          continue;
-        }
-        if (/\bThinking\b/i.test(t) || /\bReasoning\b/i.test(t)) {
-          return { busy: true, reason: "thinking" };
-        }
+      if (/\bThinking\b/i.test(t) || /\bReasoning\b/i.test(t)) {
+        return { busy: true, reason: "thinking" };
       }
-    }
-
-    // Composer send disabled often means generation in progress
-    const send = findSendButton();
-    if (send && send.disabled && !findComposer()?.textContent?.trim()) {
-      // weak signal — only treat as busy if we already saw activity
     }
 
     return { busy: false, reason: null };
@@ -226,10 +380,6 @@
     };
   }
 
-  /**
-   * Wait through Thinking + streaming. Idle timeout extends while busy,
-   * capped by hardTimeoutMs.
-   */
   async function waitForNewReply(
     previousCount,
     timeoutMs = 10 * 60 * 1000,
@@ -253,7 +403,6 @@
         lastBusyReason = activity.reason;
         if (activity.reason === "streaming") sawStreaming = true;
         if (activity.reason === "thinking") sawThinking = true;
-        // Keep waiting while ChatGPT is thinking/generating
         idleDeadline = Math.min(hardDeadline, now + timeoutMs);
         stableText = "";
         stableSince = 0;
@@ -264,10 +413,8 @@
       if (now > idleDeadline) break;
 
       if (count > previousCount && text.length > 20) {
-        // Require text to stay unchanged briefly so Thinking→answer transitions settle
         if (text === stableText) {
           if (now - stableSince >= 1500) {
-            // Final re-check not busy
             const again = isChatgptBusy();
             if (again.busy) {
               idleDeadline = Math.min(hardDeadline, Date.now() + timeoutMs);
@@ -303,45 +450,61 @@
     };
   }
 
-  async function prepareAndSend({ prompt, images, pasteGapMs = 900 }) {
+  async function pasteOnly({ prompt, images, pasteGapMs = 1200 }) {
     if (!findComposer()) {
-      return { ok: false, reason: "ChatGPT composer not found" };
+      return {
+        ok: false,
+        reason:
+          "ChatGPT composer not found (expected form[data-chatgpt-composer] .ProseMirror[data-composer-markdown])",
+      };
     }
 
-    const beforeCount = getAssistantMessages().length;
     await clearComposer();
+    const attached = [];
 
-    // Images first (refs → A → B), then prompt text
     for (let i = 0; i < (images || []).length; i++) {
       const img = images[i];
-      await pasteImage(img.base64, img.mime || "image/png", img.filename || `img-${i + 1}.png`);
+      const result = await pasteImage(
+        img.base64,
+        img.mime || "image/png",
+        img.filename || `img-${i + 1}.png`
+      );
+      attached.push({ index: i, ...result });
+      if (!result.ok) {
+        return {
+          ok: false,
+          reason: result.reason || `failed attaching image ${i + 1}`,
+          attached,
+          attachmentCount: attachmentCount(),
+        };
+      }
       await sleep(pasteGapMs);
     }
 
     if (prompt) {
-      await insertText(prompt);
-      await sleep(400);
+      const textResult = await insertText(prompt);
+      if (!textResult.ok) {
+        return { ok: false, reason: "failed to insert prompt text", attached };
+      }
     }
 
-    const sendResult = await sendMessage();
-    if (!sendResult.ok) return sendResult;
-
-    const reply = await waitForNewReply(beforeCount);
-    return { ...reply, send: sendResult, beforeCount };
+    return {
+      ok: true,
+      messageCount: getAssistantMessages().length,
+      attachmentCount: attachmentCount(),
+      attached,
+      hasComposer: true,
+    };
   }
 
-  async function pasteOnly({ prompt, images, pasteGapMs = 900 }) {
-    if (!findComposer()) {
-      return { ok: false, reason: "ChatGPT composer not found" };
-    }
-    await clearComposer();
-    for (let i = 0; i < (images || []).length; i++) {
-      const img = images[i];
-      await pasteImage(img.base64, img.mime || "image/png", img.filename || `img-${i + 1}.png`);
-      await sleep(pasteGapMs);
-    }
-    if (prompt) await insertText(prompt);
-    return { ok: true, messageCount: getAssistantMessages().length };
+  async function prepareAndSend(payload) {
+    const pasted = await pasteOnly(payload || {});
+    if (!pasted.ok) return pasted;
+    const beforeCount = getAssistantMessages().length;
+    const sendResult = await sendMessage();
+    if (!sendResult.ok) return sendResult;
+    const reply = await waitForNewReply(beforeCount);
+    return { ...reply, send: sendResult, beforeCount, paste: pasted };
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -353,6 +516,9 @@
           return {
             ok: true,
             hasComposer: Boolean(findComposer()),
+            hasForm: Boolean(findComposerForm()),
+            hasFileInput: Boolean(findImageFileInput()),
+            attachmentCount: attachmentCount(),
             url: location.href,
             messageCount: getAssistantMessages().length,
           };
@@ -379,9 +545,9 @@
       }
     };
 
-    run().then(sendResponse).catch((err) =>
-      sendResponse({ ok: false, reason: String(err?.message || err) })
-    );
+    run()
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, reason: String(err?.message || err) }));
     return true;
   });
 })();

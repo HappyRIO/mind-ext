@@ -16,11 +16,19 @@
   box-sizing: border-box;
 }
 
+html,
 body {
+  height: 100%;
   margin: 0;
+}
+
+body {
   width: 100%;
-  min-height: 100vh;
-  overflow: auto;
+  height: 100%;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background:
     radial-gradient(120% 80% at 0% 0%, #1a2a3d 0%, transparent 55%),
     radial-gradient(100% 60% at 100% 0%, #243248 0%, transparent 45%),
@@ -28,10 +36,11 @@ body {
   color: var(--text);
   font: 13px/1.4 var(--font);
   padding: 14px;
+  gap: 10px;
 }
 
 header {
-  margin-bottom: 12px;
+  flex: 0 0 auto;
 }
 
 .brand {
@@ -46,10 +55,10 @@ header {
 }
 
 .modes {
+  flex: 0 0 auto;
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
-  margin-bottom: 12px;
 }
 
 .mode {
@@ -74,12 +83,17 @@ header {
 }
 
 .status-card,
+.completed-card,
+.confirm {
+  flex: 0 0 auto;
+}
+
+.status-card,
 .completed-card {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 10px 12px;
-  margin-bottom: 10px;
 }
 
 .completed-card label {
@@ -155,7 +169,7 @@ header {
 }
 
 .actions {
-  margin-bottom: 10px;
+  flex: 0 0 auto;
 }
 
 button {
@@ -193,7 +207,6 @@ button.ghost {
   border: 1px solid #3f5a2a;
   border-radius: 10px;
   padding: 10px;
-  margin-bottom: 10px;
 }
 
 .confirm p {
@@ -201,6 +214,10 @@ button.ghost {
 }
 
 .log-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: #121820;
@@ -208,6 +225,7 @@ button.ghost {
 }
 
 .log-title {
+  flex: 0 0 auto;
   padding: 6px 10px;
   color: var(--muted);
   border-bottom: 1px solid var(--line);
@@ -217,7 +235,8 @@ button.ghost {
 }
 
 .log {
-  max-height: 240px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow: auto;
   padding: 8px 10px;
   font-family: ui-monospace, Consolas, monospace;

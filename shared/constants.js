@@ -18,7 +18,7 @@ export const CONFIDENCE_LEVELS = [
 
 export const IMAGE_LOAD_MIN_MS = 10000;
 export const IMAGE_LOAD_MAX_MS = 30000;
-export const PASTE_GAP_MS = 900;
+export const PASTE_GAP_MS = 1200;
 /** Idle wait after send before giving up (extended while Thinking/streaming). */
 export const CHAT_REPLY_TIMEOUT_MS = 10 * 60 * 1000;
 /** Absolute ceiling including long Thinking + streaming. */

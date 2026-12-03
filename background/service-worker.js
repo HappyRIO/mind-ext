@@ -408,8 +408,15 @@ async function runOneTask() {
     images,
     pasteGapMs: PASTE_GAP_MS,
   });
-  if (!paste?.ok) throw new Error(paste?.reason || "paste failed");
-  log("Pasted into ChatGPT composer");
+  if (!paste?.ok) {
+    throw new Error(
+      paste?.reason ||
+        `paste failed (attachments=${paste?.attachmentCount ?? "?"})`
+    );
+  }
+  log(
+    `Pasted into ChatGPT composer (attachments=${paste.attachmentCount ?? "?"})`
+  );
 
   if (state.mode === MODES.STEP) {
     setPhase("confirm_paste", "Confirm paste looks correct, then Continue (or Retry).");
