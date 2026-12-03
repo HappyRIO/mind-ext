@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.16";
+  const BUILD = "0.2.18";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -603,6 +603,10 @@
 
   window.__mindriftAnnotationOnMessage = (message, _sender, sendResponse) => {
     const { type, payload } = message || {};
+    // Both content scripts can live in the same tab. Never answer another
+    // script's messages: the first sendResponse wins, so a reply like
+    // "unknown type" here would hide the real handler's answer.
+    if (typeof type !== "string" || !type.startsWith("ANNOTATION_")) return false;
 
     const run = async () => {
       switch (type) {

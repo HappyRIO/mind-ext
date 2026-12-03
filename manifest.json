@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Mindrift Annotation Assistant",
-  "version": "0.2.17",
+  "version": "0.2.18",
   "description": "Automates annotation image-choice workflow via ChatGPT tab (side panel control).",
   "action": {
     "default_title": "Mindrift Annotation Assistant",
@@ -55,6 +55,7 @@
     },
     {
       "matches": ["http://*/*", "https://*/*"],
+      "exclude_matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"],
       "js": ["content/annotation.js"],
       "run_at": "document_idle"
     }

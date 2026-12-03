@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.17";
+  const BUILD = "0.2.18";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -605,6 +605,10 @@
 
   window.__mindriftChatgptOnMessage = (message, _sender, sendResponse) => {
     const { type, payload } = message || {};
+    // Both content scripts can live in the same tab. Never answer another
+    // script's messages: the first sendResponse wins, so a reply like
+    // "unknown type" here would hide the real handler's answer.
+    if (typeof type !== "string" || !type.startsWith("CHATGPT_")) return false;
 
     const run = async () => {
       switch (type) {
