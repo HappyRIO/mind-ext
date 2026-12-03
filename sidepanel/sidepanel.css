@@ -39,8 +39,20 @@ body {
   gap: 10px;
 }
 
-header {
+header,
+.header-row {
   flex: 0 0 auto;
+}
+
+.header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.title-block {
+  min-width: 0;
 }
 
 .brand {
@@ -55,22 +67,25 @@ header {
 }
 
 .modes {
-  flex: 0 0 auto;
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
 }
 
 .mode {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 4px;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 8px;
-  padding: 8px 6px;
+  padding: 6px 8px;
   cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .mode:has(input:checked) {
@@ -83,45 +98,20 @@ header {
 }
 
 .status-card,
-.completed-card,
 .confirm {
   flex: 0 0 auto;
 }
 
-.status-card,
-.completed-card {
+.status-card {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 10px 12px;
 }
 
-.completed-card label {
-  display: block;
-  color: var(--muted);
-  margin-bottom: 6px;
-}
-
-.completed-row {
-  display: grid;
-  grid-template-columns: 88px 1fr;
-  gap: 8px;
-}
-
-.completed-row input {
+.probe-btn {
   width: 100%;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: #10161d;
-  color: var(--text);
-  padding: 8px;
-  font: inherit;
-}
-
-.hint {
-  margin: 8px 0 0;
-  color: var(--muted);
-  font-size: 11px;
+  margin-top: 10px;
 }
 
 .row {

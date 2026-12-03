@@ -58,38 +58,68 @@
     return true;
   }
 
-  async function waitForImagesLoaded({ minMs = 10000, maxMs = 30000 } = {}) {
+  function nextPollDelay(pollMinMs, pollMaxMs) {
+    const lo = Math.max(200, Number(pollMinMs) || 1000);
+    const hi = Math.max(lo, Number(pollMaxMs) || 10000);
+    return lo + Math.floor(Math.random() * (hi - lo + 1));
+  }
+
+  function contentReady() {
+    const prompt = textOf(document.querySelector(SELECTORS.prompt));
+    const a = document.querySelector(SELECTORS.img1);
+    const b = document.querySelector(SELECTORS.img2);
+    const refs = [
+      ...(document.querySelector(SELECTORS.hintsList)?.querySelectorAll("img") || []),
+    ];
+    const refOk = refs.every((img) => imgReady(img));
+    const imagesOk = imgReady(a) && imgReady(b) && refOk;
+    return {
+      ready: Boolean(prompt) && imagesOk,
+      promptReady: Boolean(prompt),
+      imagesOk,
+      img1: imgReady(a),
+      img2: imgReady(b),
+      refCount: refs.length,
+      refsOk: refOk,
+    };
+  }
+
+  /**
+   * Wait 30s first (slow generated images), then poll every 1–10s
+   * until prompt + all images are fully loaded.
+   */
+  async function waitForImagesLoaded({
+    minMs = 30000,
+    maxMs = 10 * 60 * 1000,
+    pollMinMs = 1000,
+    pollMaxMs = 10000,
+  } = {}) {
     const start = Date.now();
-    const img1 = () => document.querySelector(SELECTORS.img1);
-    const img2 = () => document.querySelector(SELECTORS.img2);
-    const refs = () =>
-      [...(document.querySelector(SELECTORS.hintsList)?.querySelectorAll("img") || [])];
 
-    // Always wait at least minMs for slow "generated" images
+    // Mandatory initial wait — do not extract yet
     while (Date.now() - start < minMs) {
-      await sleep(400);
-    }
-
-    while (Date.now() - start < maxMs) {
-      const a = img1();
-      const b = img2();
-      const refOk = refs().every((img) => imgReady(img));
-      if (imgReady(a) && imgReady(b) && refOk) {
-        return {
-          ok: true,
-          waitedMs: Date.now() - start,
-          refCount: refs().length,
-        };
-      }
       await sleep(500);
     }
 
+    while (Date.now() - start < maxMs) {
+      const status = contentReady();
+      if (status.ready) {
+        return {
+          ok: true,
+          waitedMs: Date.now() - start,
+          refCount: status.refCount,
+          ...status,
+        };
+      }
+      await sleep(nextPollDelay(pollMinMs, pollMaxMs));
+    }
+
+    const finalStatus = contentReady();
     return {
       ok: false,
       waitedMs: Date.now() - start,
-      reason: "image load timeout",
-      img1: imgReady(img1()),
-      img2: imgReady(img2()),
+      reason: "image/prompt load timeout",
+      ...finalStatus,
     };
   }
 

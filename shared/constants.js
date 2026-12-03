@@ -16,8 +16,13 @@ export const CONFIDENCE_LEVELS = [
   "Extra Low",
 ];
 
-export const IMAGE_LOAD_MIN_MS = 10000;
-export const IMAGE_LOAD_MAX_MS = 30000;
+/** Initial wait before first readiness check (generated images load slowly). */
+export const IMAGE_LOAD_MIN_MS = 30000;
+/** Keep polling after the initial wait until loaded (or this hard cap). */
+export const IMAGE_LOAD_MAX_MS = 10 * 60 * 1000;
+/** Poll interval while waiting for full image load (1–10s). */
+export const IMAGE_LOAD_POLL_MIN_MS = 1000;
+export const IMAGE_LOAD_POLL_MAX_MS = 10000;
 export const PASTE_GAP_MS = 1200;
 /** Idle wait after send before giving up (extended while Thinking/streaming). */
 export const CHAT_REPLY_TIMEOUT_MS = 10 * 60 * 1000;

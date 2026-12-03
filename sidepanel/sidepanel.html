@@ -7,25 +7,26 @@
     <link rel="stylesheet" href="sidepanel.css" />
   </head>
   <body>
-    <header>
-      <div class="brand">Mindrift</div>
-      <div class="subtitle">Annotation Assistant</div>
+    <header class="header-row">
+      <div class="title-block">
+        <div class="brand">Mindrift</div>
+        <div class="subtitle">Annotation Assistant</div>
+      </div>
+      <section class="modes">
+        <label class="mode">
+          <input type="radio" name="mode" value="step" />
+          <span>Step</span>
+        </label>
+        <label class="mode">
+          <input type="radio" name="mode" value="half-auto" />
+          <span>Half-auto</span>
+        </label>
+        <label class="mode">
+          <input type="radio" name="mode" value="auto" />
+          <span>Auto</span>
+        </label>
+      </section>
     </header>
-
-    <section class="modes">
-      <label class="mode">
-        <input type="radio" name="mode" value="step" />
-        <span>Step</span>
-      </label>
-      <label class="mode">
-        <input type="radio" name="mode" value="half-auto" />
-        <span>Half-auto</span>
-      </label>
-      <label class="mode">
-        <input type="radio" name="mode" value="auto" />
-        <span>Auto</span>
-      </label>
-    </section>
 
     <section class="status-card">
       <div class="row">
@@ -54,15 +55,7 @@
       </div>
       <p id="status" class="status-text">Idle</p>
       <pre id="parse" class="parse hidden"></pre>
-    </section>
-
-    <section class="completed-card">
-      <label for="completedInput">Already completed (manual)</label>
-      <div class="completed-row">
-        <input id="completedInput" type="number" min="0" max="19" value="0" />
-        <button id="btnProbe" class="ghost" type="button">Refresh status</button>
-      </div>
-      <p class="hint">On Start: if expired, clicks OK then continues. Counter should be tasks already done in this HIT.</p>
+      <button id="btnProbe" class="ghost probe-btn" type="button">Refresh status</button>
     </section>
 
     <section class="actions">

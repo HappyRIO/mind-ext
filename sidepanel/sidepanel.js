@@ -15,7 +15,6 @@ const els = {
   btnConfirm: $("btnConfirm"),
   btnRetry: $("btnRetry"),
   btnProbe: $("btnProbe"),
-  completedInput: $("completedInput"),
   pageState: $("pageState"),
   expiredState: $("expiredState"),
   timerState: $("timerState"),
@@ -59,7 +58,8 @@ function renderPageStatus(pageStatus) {
   els.pageState.textContent = pageStatus.isAnnotationPage ? "annotation ready" : "not annotation";
   els.pageState.className = pageStatus.isAnnotationPage ? "badge-ok" : "badge-bad";
 
-  els.expiredState.textContent = pageStatus.expired || pageStatus.modalVisible ? "YES — will click OK on Start" : "no";
+  els.expiredState.textContent =
+    pageStatus.expired || pageStatus.modalVisible ? "YES — will click OK on Start" : "no";
   els.expiredState.className =
     pageStatus.expired || pageStatus.modalVisible ? "badge-warn" : "badge-ok";
 
@@ -84,11 +84,6 @@ function render(state) {
   els.phase.textContent = state.phase || "idle";
   els.tasks.textContent = `${state.taskIndex || 0} / ${state.maxTasks || 20}`;
   els.status.textContent = state.status || "";
-
-  if (!state.running && typeof state.taskIndex === "number") {
-    els.completedInput.value = String(state.taskIndex);
-  }
-  els.completedInput.disabled = Boolean(state.running);
 
   renderPageStatus(state.pageStatus);
 
@@ -125,14 +120,7 @@ function render(state) {
   renderLog(state.logs || []);
 }
 
-async function syncCompletedFromInput() {
-  const n = Math.max(0, Math.min(19, Number(els.completedInput.value) || 0));
-  els.completedInput.value = String(n);
-  await send(MSG.SET_COMPLETED, { completed: n });
-}
-
 els.btnStart.addEventListener("click", async () => {
-  await syncCompletedFromInput();
   await send(MSG.START);
   render(await send(MSG.GET_STATE));
 });
@@ -153,10 +141,6 @@ els.btnRetry.addEventListener("click", async () => {
 els.btnProbe.addEventListener("click", async () => {
   const res = await send(MSG.PROBE_STATUS);
   render(res?.state || (await send(MSG.GET_STATE)));
-});
-
-els.completedInput.addEventListener("change", () => {
-  syncCompletedFromInput();
 });
 
 document.querySelectorAll('input[name="mode"]').forEach((input) => {

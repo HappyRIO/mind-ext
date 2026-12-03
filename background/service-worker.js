@@ -4,6 +4,8 @@ import {
   MAX_TASKS_PER_HIT,
   IMAGE_LOAD_MIN_MS,
   IMAGE_LOAD_MAX_MS,
+  IMAGE_LOAD_POLL_MIN_MS,
+  IMAGE_LOAD_POLL_MAX_MS,
   PASTE_GAP_MS,
   CHAT_REPLY_TIMEOUT_MS,
   CHAT_REPLY_HARD_TIMEOUT_MS,
@@ -376,16 +378,26 @@ async function runOneTask() {
   const annId = state.annotationTabId;
   const gptId = state.chatgptTabId;
 
-  setPhase("wait_images", `Task ${state.taskIndex + 1}: waiting for images…`);
+  setPhase(
+    "wait_images",
+    `Task ${state.taskIndex + 1}: waiting 30s, then polling until images fully load…`
+  );
+  log("Waiting 30s for slow image load, then polling every 1–10s…");
   const load = await sendToTab(annId, "ANNOTATION_WAIT_IMAGES", {
     minMs: IMAGE_LOAD_MIN_MS,
     maxMs: IMAGE_LOAD_MAX_MS,
+    pollMinMs: IMAGE_LOAD_POLL_MIN_MS,
+    pollMaxMs: IMAGE_LOAD_POLL_MAX_MS,
   });
   if (!load?.ok) {
-    log(`Image wait issue: ${load?.reason || "unknown"} (continuing)`, "warn");
-  } else {
-    log(`Images ready after ${load.waitedMs}ms (refs=${load.refCount})`);
+    throw new Error(
+      load?.reason ||
+        `images/prompt not ready (img1=${load?.img1} img2=${load?.img2} prompt=${load?.promptReady})`
+    );
   }
+  log(
+    `Content ready after ${Math.round((load.waitedMs || 0) / 1000)}s (refs=${load.refCount})`
+  );
 
   assertRunning();
   setPhase("extract", `Task ${state.taskIndex + 1}: extracting prompt & images…`);
