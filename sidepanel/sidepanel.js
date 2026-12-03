@@ -14,6 +14,12 @@ const els = {
   btnStop: $("btnStop"),
   btnConfirm: $("btnConfirm"),
   btnRetry: $("btnRetry"),
+  btnProbe: $("btnProbe"),
+  completedInput: $("completedInput"),
+  pageState: $("pageState"),
+  expiredState: $("expiredState"),
+  timerState: $("timerState"),
+  detectedTask: $("detectedTask"),
 };
 
 function send(type, payload) {
@@ -22,7 +28,7 @@ function send(type, payload) {
 
 function renderLog(logs = []) {
   els.log.innerHTML = "";
-  for (const entry of logs.slice(-30)) {
+  for (const entry of logs.slice(-40)) {
     const div = document.createElement("div");
     div.className = entry.level || "info";
     const time = new Date(entry.t).toLocaleTimeString();
@@ -30,6 +36,41 @@ function renderLog(logs = []) {
     els.log.appendChild(div);
   }
   els.log.scrollTop = els.log.scrollHeight;
+}
+
+function renderPageStatus(pageStatus) {
+  if (!pageStatus) {
+    els.pageState.textContent = "—";
+    els.expiredState.textContent = "—";
+    els.timerState.textContent = "—";
+    els.detectedTask.textContent = "—";
+    return;
+  }
+
+  if (!pageStatus.ok || pageStatus.reason) {
+    els.pageState.textContent = pageStatus.reason || "not found";
+    els.pageState.className = "badge-bad";
+    els.expiredState.textContent = "—";
+    els.timerState.textContent = "—";
+    els.detectedTask.textContent = "—";
+    return;
+  }
+
+  els.pageState.textContent = pageStatus.isAnnotationPage ? "annotation ready" : "not annotation";
+  els.pageState.className = pageStatus.isAnnotationPage ? "badge-ok" : "badge-bad";
+
+  els.expiredState.textContent = pageStatus.expired || pageStatus.modalVisible ? "YES — will click OK on Start" : "no";
+  els.expiredState.className =
+    pageStatus.expired || pageStatus.modalVisible ? "badge-warn" : "badge-ok";
+
+  els.timerState.textContent = pageStatus.timerText || "—";
+
+  const p = pageStatus.progress;
+  if (p?.current != null) {
+    els.detectedTask.textContent = `Task ${p.current} / ${p.total} (done ${p.completed})`;
+  } else {
+    els.detectedTask.textContent = "not shown on page";
+  }
 }
 
 function render(state) {
@@ -44,6 +85,13 @@ function render(state) {
   els.tasks.textContent = `${state.taskIndex || 0} / ${state.maxTasks || 20}`;
   els.status.textContent = state.status || "";
 
+  if (!state.running && typeof state.taskIndex === "number") {
+    els.completedInput.value = String(state.taskIndex);
+  }
+  els.completedInput.disabled = Boolean(state.running);
+
+  renderPageStatus(state.pageStatus);
+
   if (state.lastParse?.ok) {
     els.parse.classList.remove("hidden");
     els.parse.textContent = `Winner: Image ${state.lastParse.choice}\nConfidence: ${state.lastParse.confidence}`;
@@ -56,6 +104,7 @@ function render(state) {
 
   els.btnStart.disabled = Boolean(state.running);
   els.btnStop.disabled = !state.running && !state.pendingConfirm;
+  els.btnProbe.disabled = Boolean(state.running);
 
   if (state.pendingConfirm) {
     els.confirmBar.classList.remove("hidden");
@@ -76,16 +125,21 @@ function render(state) {
   renderLog(state.logs || []);
 }
 
+async function syncCompletedFromInput() {
+  const n = Math.max(0, Math.min(19, Number(els.completedInput.value) || 0));
+  els.completedInput.value = String(n);
+  await send(MSG.SET_COMPLETED, { completed: n });
+}
+
 els.btnStart.addEventListener("click", async () => {
+  await syncCompletedFromInput();
   await send(MSG.START);
-  const state = await send(MSG.GET_STATE);
-  render(state);
+  render(await send(MSG.GET_STATE));
 });
 
 els.btnStop.addEventListener("click", async () => {
   await send(MSG.STOP);
-  const state = await send(MSG.GET_STATE);
-  render(state);
+  render(await send(MSG.GET_STATE));
 });
 
 els.btnConfirm.addEventListener("click", async () => {
@@ -94,6 +148,15 @@ els.btnConfirm.addEventListener("click", async () => {
 
 els.btnRetry.addEventListener("click", async () => {
   await send(MSG.RETRY);
+});
+
+els.btnProbe.addEventListener("click", async () => {
+  const res = await send(MSG.PROBE_STATUS);
+  render(res?.state || (await send(MSG.GET_STATE)));
+});
+
+els.completedInput.addEventListener("change", () => {
+  syncCompletedFromInput();
 });
 
 document.querySelectorAll('input[name="mode"]').forEach((input) => {
@@ -106,17 +169,18 @@ document.querySelectorAll('input[name="mode"]').forEach((input) => {
 chrome.runtime.onMessage.addListener((message) => {
   if (message?.type === MSG.STATE_CHANGED) render(message.state);
   if (message?.type === MSG.LOG) {
-    // soft refresh
     send(MSG.GET_STATE).then(render);
   }
 });
 
 send(MSG.GET_STATE)
-  .then((state) => {
+  .then(async (state) => {
     if (!state?.mode) {
       document.querySelector(`input[name="mode"][value="${DEFAULT_MODE}"]`).checked = true;
     }
     render(state);
+    const probed = await send(MSG.PROBE_STATUS);
+    render(probed?.state || (await send(MSG.GET_STATE)));
   })
   .catch((err) => {
     els.status.textContent = String(err);

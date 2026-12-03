@@ -256,6 +256,82 @@
     return { ok: true, hitLikelyComplete: false, url: location.href };
   }
 
+  function detectTaskProgress() {
+    const headerStrong = textOf(
+      document.querySelector(".card-body > .d-flex strong, .card-body strong")
+    );
+    const snippets = [
+      headerStrong,
+      textOf(document.querySelector(".navbar-brand")),
+      textOf(document.body).slice(0, 2500),
+    ].filter(Boolean);
+
+    for (const t of snippets) {
+      let m = t.match(/Task\s*#?\s*(\d+)\s*(?:of|\/)\s*(\d+)/i);
+      if (m) {
+        const current = Number(m[1]);
+        const total = Number(m[2]);
+        return {
+          current,
+          total,
+          // "Task 8 of 20" means currently on 8 → 7 already completed
+          completed: Math.max(0, current - 1),
+          source: "task-of",
+          headerText: headerStrong || m[0],
+        };
+      }
+      m = t.match(/(\d+)\s*\/\s*(\d+)\s*(?:tasks?|completed)?/i);
+      if (m) {
+        const a = Number(m[1]);
+        const b = Number(m[2]);
+        // Prefer "completed/total" reading when labeled, else treat as current/total
+        if (/completed/i.test(m[0])) {
+          return { current: a + 1, total: b, completed: a, source: "completed-slash", headerText: headerStrong || m[0] };
+        }
+        return {
+          current: a,
+          total: b,
+          completed: Math.max(0, a - 1),
+          source: "slash",
+          headerText: headerStrong || m[0],
+        };
+      }
+    }
+    return {
+      current: null,
+      total: 20,
+      completed: null,
+      source: "unknown",
+      headerText: headerStrong || "",
+    };
+  }
+
+  function getPageStatus() {
+    const annotation = isAnnotationPage();
+    const timer = getTimerInfo();
+    const progress = detectTaskProgress();
+    const img1 = document.querySelector(SELECTORS.img1);
+    const img2 = document.querySelector(SELECTORS.img2);
+    return {
+      ok: true,
+      isAnnotationPage: annotation,
+      url: location.href,
+      title: document.title,
+      expired: Boolean(timer.expired),
+      modalVisible: Boolean(timer.modalVisible),
+      timerText: timer.text || "",
+      remainingMs: timer.remainingMs || 0,
+      progress,
+      fingerprint: annotation ? taskFingerprint() : null,
+      imagesPresent: Boolean(img1 && img2),
+      imagesLoaded: Boolean(imgReady(img1) && imgReady(img2)),
+      referenceCount: collectReferenceImageUrls().length,
+      promptPreview: annotation
+        ? textOf(document.querySelector(SELECTORS.prompt)).slice(0, 160)
+        : "",
+    };
+  }
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const { type, payload } = message || {};
 
@@ -263,6 +339,8 @@
       switch (type) {
         case "ANNOTATION_PING":
           return { ok: true, isAnnotationPage: isAnnotationPage(), url: location.href };
+        case "ANNOTATION_PAGE_STATUS":
+          return getPageStatus();
         case "ANNOTATION_EXTRACT":
           return extractTask();
         case "ANNOTATION_WAIT_IMAGES":

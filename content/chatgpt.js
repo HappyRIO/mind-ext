@@ -155,37 +155,152 @@
     return { ok: true, method: "button" };
   }
 
-  async function waitForNewReply(previousCount, timeoutMs = 180000) {
-    const start = Date.now();
-    let sawStreaming = false;
+  function isChatgptBusy() {
+    // Stop / streaming controls
+    if (
+      document.querySelector('[data-testid="stop-button"]') ||
+      document.querySelector('button[aria-label*="Stop generating" i]') ||
+      document.querySelector('button[aria-label*="Stop" i]:not([disabled])')
+    ) {
+      return { busy: true, reason: "streaming" };
+    }
 
-    while (Date.now() - start < timeoutMs) {
-      const msgs = getAssistantMessages();
-      const busy =
-        document.querySelector('button[aria-label*="Stop" i]') ||
-        document.querySelector('[data-testid="stop-button"]') ||
-        document.querySelector('button[aria-label*="Stop generating" i]');
+    // Thinking / reasoning UI (varies by model)
+    const thinkingSelectors = [
+      '[data-testid*="thinking" i]',
+      '[data-testid*="reasoning" i]',
+      '[class*="thinking" i]',
+      '[class*="reasoning" i]',
+      'button[aria-label*="Thinking" i]',
+      'div[aria-label*="Thinking" i]',
+    ];
+    for (const sel of thinkingSelectors) {
+      try {
+        if (document.querySelector(sel)) {
+          return { busy: true, reason: "thinking" };
+        }
+      } catch {
+        // ignore invalid selector edge cases
+      }
+    }
 
-      if (busy) sawStreaming = true;
+    // Visible "Thinking…" / "Thought for Ns" near the latest turn
+    const probeRoots = [
+      ...document.querySelectorAll('[data-message-author-role="assistant"]'),
+      ...document.querySelectorAll("[data-message-id]"),
+      ...document.querySelectorAll("main"),
+    ].slice(-6);
 
-      if (msgs.length > previousCount && !busy) {
-        // Settle so final text is complete
-        await sleep(800);
-        const settled = getAssistantMessages();
-        const text = settled[settled.length - 1] || "";
-        if (text.length > 20) {
-          return {
-            ok: true,
-            text,
-            messageCount: settled.length,
-            waitedMs: Date.now() - start,
-            sawStreaming,
-          };
+    for (const root of probeRoots) {
+      const t = (root.innerText || root.textContent || "").slice(0, 800);
+      if (
+        /\bThinking\b\.*/i.test(t) ||
+        /\bThinking\b\s*…/i.test(t) ||
+        /\bThought for\b/i.test(t) ||
+        /\bReasoning\b/i.test(t)
+      ) {
+        // If the block only says Thought for Xs and already has a long answer, may be finished summary
+        if (/\bThought for\b/i.test(t) && t.length > 120 && !/\bThinking\b/i.test(t)) {
+          continue;
+        }
+        if (/\bThinking\b/i.test(t) || /\bReasoning\b/i.test(t)) {
+          return { busy: true, reason: "thinking" };
         }
       }
+    }
+
+    // Composer send disabled often means generation in progress
+    const send = findSendButton();
+    if (send && send.disabled && !findComposer()?.textContent?.trim()) {
+      // weak signal — only treat as busy if we already saw activity
+    }
+
+    return { busy: false, reason: null };
+  }
+
+  function latestAssistantText() {
+    const msgs = getAssistantMessages();
+    return {
+      count: msgs.length,
+      text: msgs[msgs.length - 1] || "",
+    };
+  }
+
+  /**
+   * Wait through Thinking + streaming. Idle timeout extends while busy,
+   * capped by hardTimeoutMs.
+   */
+  async function waitForNewReply(
+    previousCount,
+    timeoutMs = 10 * 60 * 1000,
+    hardTimeoutMs = 15 * 60 * 1000
+  ) {
+    const start = Date.now();
+    let idleDeadline = start + timeoutMs;
+    const hardDeadline = start + hardTimeoutMs;
+    let sawStreaming = false;
+    let sawThinking = false;
+    let lastBusyReason = null;
+    let stableText = "";
+    let stableSince = 0;
+
+    while (Date.now() < hardDeadline) {
+      const now = Date.now();
+      const activity = isChatgptBusy();
+      const { count, text } = latestAssistantText();
+
+      if (activity.busy) {
+        lastBusyReason = activity.reason;
+        if (activity.reason === "streaming") sawStreaming = true;
+        if (activity.reason === "thinking") sawThinking = true;
+        // Keep waiting while ChatGPT is thinking/generating
+        idleDeadline = Math.min(hardDeadline, now + timeoutMs);
+        stableText = "";
+        stableSince = 0;
+        await sleep(700);
+        continue;
+      }
+
+      if (now > idleDeadline) break;
+
+      if (count > previousCount && text.length > 20) {
+        // Require text to stay unchanged briefly so Thinking→answer transitions settle
+        if (text === stableText) {
+          if (now - stableSince >= 1500) {
+            // Final re-check not busy
+            const again = isChatgptBusy();
+            if (again.busy) {
+              idleDeadline = Math.min(hardDeadline, Date.now() + timeoutMs);
+              await sleep(700);
+              continue;
+            }
+            return {
+              ok: true,
+              text,
+              messageCount: count,
+              waitedMs: Date.now() - start,
+              sawStreaming,
+              sawThinking,
+              lastBusyReason,
+            };
+          }
+        } else {
+          stableText = text;
+          stableSince = now;
+        }
+      }
+
       await sleep(500);
     }
-    return { ok: false, reason: "timeout waiting for ChatGPT reply" };
+
+    return {
+      ok: false,
+      reason: "timeout waiting for ChatGPT reply (thinking/streaming)",
+      waitedMs: Date.now() - start,
+      sawStreaming,
+      sawThinking,
+      lastBusyReason,
+    };
   }
 
   async function prepareAndSend({ prompt, images, pasteGapMs = 900 }) {
@@ -246,7 +361,11 @@
         case "CHATGPT_SEND":
           return sendMessage();
         case "CHATGPT_WAIT_REPLY":
-          return waitForNewReply(payload?.previousCount ?? getAssistantMessages().length, payload?.timeoutMs);
+          return waitForNewReply(
+            payload?.previousCount ?? getAssistantMessages().length,
+            payload?.timeoutMs,
+            payload?.hardTimeoutMs
+          );
         case "CHATGPT_PREPARE_AND_SEND":
           return prepareAndSend(payload || {});
         case "CHATGPT_GET_LAST_REPLY": {

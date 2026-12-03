@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Mindrift Assistant</title>
-    <link rel="stylesheet" href="popup.css" />
+    <link rel="stylesheet" href="sidepanel.css" />
   </head>
   <body>
     <header>
@@ -29,15 +29,40 @@
 
     <section class="status-card">
       <div class="row">
+        <span class="label">Page</span>
+        <span id="pageState">—</span>
+      </div>
+      <div class="row">
+        <span class="label">Expired</span>
+        <span id="expiredState">—</span>
+      </div>
+      <div class="row">
+        <span class="label">Timer</span>
+        <span id="timerState">—</span>
+      </div>
+      <div class="row">
+        <span class="label">Detected task</span>
+        <span id="detectedTask">—</span>
+      </div>
+      <div class="row">
         <span class="label">Phase</span>
         <span id="phase">idle</span>
       </div>
       <div class="row">
-        <span class="label">Tasks</span>
+        <span class="label">Completed</span>
         <span id="tasks">0 / 20</span>
       </div>
       <p id="status" class="status-text">Idle</p>
       <pre id="parse" class="parse hidden"></pre>
+    </section>
+
+    <section class="completed-card">
+      <label for="completedInput">Already completed (manual)</label>
+      <div class="completed-row">
+        <input id="completedInput" type="number" min="0" max="19" value="0" />
+        <button id="btnProbe" class="ghost" type="button">Refresh status</button>
+      </div>
+      <p class="hint">On Start: if expired, clicks OK then continues. Counter should be tasks already done in this HIT.</p>
     </section>
 
     <section class="actions">
@@ -58,6 +83,6 @@
       <div id="log" class="log"></div>
     </section>
 
-    <script type="module" src="popup.js"></script>
+    <script type="module" src="sidepanel.js"></script>
   </body>
 </html>

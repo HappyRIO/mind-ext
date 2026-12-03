@@ -19,12 +19,17 @@ export const CONFIDENCE_LEVELS = [
 export const IMAGE_LOAD_MIN_MS = 10000;
 export const IMAGE_LOAD_MAX_MS = 30000;
 export const PASTE_GAP_MS = 900;
-export const CHAT_REPLY_TIMEOUT_MS = 180000;
+/** Idle wait after send before giving up (extended while Thinking/streaming). */
+export const CHAT_REPLY_TIMEOUT_MS = 10 * 60 * 1000;
+/** Absolute ceiling including long Thinking + streaming. */
+export const CHAT_REPLY_HARD_TIMEOUT_MS = 15 * 60 * 1000;
 export const EXPIRE_POLL_MS = 5000;
 
 export const MSG = {
   GET_STATE: "GET_STATE",
   SET_MODE: "SET_MODE",
+  SET_COMPLETED: "SET_COMPLETED",
+  PROBE_STATUS: "PROBE_STATUS",
   START: "START",
   STOP: "STOP",
   CONFIRM: "CONFIRM",

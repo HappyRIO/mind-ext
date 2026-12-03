@@ -1,10 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Mindrift Annotation Assistant",
-  "version": "0.1.0",
-  "description": "Automates annotation image-choice workflow via ChatGPT tab (popup control).",
+  "version": "0.2.0",
+  "description": "Automates annotation image-choice workflow via ChatGPT tab (side panel control).",
   "action": {
-    "default_popup": "popup/popup.html",
     "default_title": "Mindrift Annotation Assistant",
     "default_icon": {
       "16": "icons/icon16.png",
@@ -17,6 +16,9 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
+  "side_panel": {
+    "default_path": "sidepanel/sidepanel.html"
+  },
   "background": {
     "service_worker": "background/service-worker.js",
     "type": "module"
@@ -28,7 +30,8 @@
     "clipboardWrite",
     "notifications",
     "alarms",
-    "offscreen"
+    "offscreen",
+    "sidePanel"
   ],
   "host_permissions": [
     "https://chatgpt.com/*",

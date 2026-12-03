@@ -5,6 +5,8 @@ import {
   IMAGE_LOAD_MIN_MS,
   IMAGE_LOAD_MAX_MS,
   PASTE_GAP_MS,
+  CHAT_REPLY_TIMEOUT_MS,
+  CHAT_REPLY_HARD_TIMEOUT_MS,
   MSG,
 } from "../shared/constants.js";
 import { parseEvaluationReply, isExtraLow } from "../shared/parse.js";
@@ -24,7 +26,14 @@ const state = {
   chatgptTabId: null,
   stopRequested: false,
   parseAttempts: 0,
+  pageStatus: null,
 };
+
+try {
+  chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+} catch {
+  // sidePanel API unavailable
+}
 
 let confirmWaiters = [];
 
@@ -46,6 +55,7 @@ function publicState() {
     pendingConfirm: state.pendingConfirm,
     annotationTabId: state.annotationTabId,
     chatgptTabId: state.chatgptTabId,
+    pageStatus: state.pageStatus,
   };
 }
 
@@ -272,6 +282,91 @@ async function ensureTabs() {
   }
 }
 
+async function probeAnnotationStatus() {
+  try {
+    let tabId = state.annotationTabId;
+    if (tabId) {
+      try {
+        const ping = await sendToTab(tabId, "ANNOTATION_PING");
+        if (!ping?.isAnnotationPage && !ping?.ok) tabId = null;
+      } catch {
+        tabId = null;
+      }
+    }
+    if (!tabId) {
+      const annotation = await findAnnotationTab();
+      if (!annotation) throw new Error("Annotation page not found");
+      tabId = annotation.id;
+      state.annotationTabId = tabId;
+    }
+
+    const status = await sendToTab(tabId, "ANNOTATION_PAGE_STATUS");
+    state.pageStatus = status;
+    emit();
+    return status;
+  } catch (err) {
+    state.pageStatus = { ok: false, reason: String(err?.message || err) };
+    emit();
+    return state.pageStatus;
+  }
+}
+
+/**
+ * Before the first task: read page status, dismiss Task Expired if needed,
+ * sync completed count when the page exposes it.
+ */
+async function prepareSession() {
+  setPhase("prepare", "Checking annotation page status…");
+  await ensureTabs();
+  let status = await probeAnnotationStatus();
+  if (!status?.isAnnotationPage && !status?.modalVisible && !status?.expired) {
+    throw new Error(status?.reason || "Annotation page not ready");
+  }
+
+  log(
+    `Status: expired=${Boolean(status.expired || status.modalVisible)}, timer="${status.timerText || ""}"`
+  );
+
+  if (status.progress?.completed != null && Number.isFinite(status.progress.completed)) {
+    // Prefer page-detected progress when available
+    state.taskIndex = Math.min(MAX_TASKS_PER_HIT, Math.max(0, status.progress.completed));
+    log(
+      `Detected page progress: Task ${status.progress.current}/${status.progress.total} → completed ${state.taskIndex}`
+    );
+    emit();
+  } else {
+    log(`Using completed count from side panel: ${state.taskIndex}`);
+  }
+
+  if (status.expired || status.modalVisible) {
+    const beforeFp = status.fingerprint || `expired-${Date.now()}`;
+    setPhase("prepare_expire", 'Task expired — clicking "OK"…');
+    log('Task Expired modal detected — clicking #expirationModalOkBtn');
+    const dismissed = await sendToTab(state.annotationTabId, "ANNOTATION_DISMISS_EXPIRE");
+    if (!dismissed?.ok && dismissed?.reason === "expiration OK button missing") {
+      throw new Error("Task Expired modal OK button not found");
+    }
+    setPhase("prepare_reload", "Waiting for new task after OK…");
+    const next = await waitForNextAnnotationTask(
+      state.annotationTabId,
+      beforeFp,
+      120000
+    );
+    if (!next?.ok) {
+      throw new Error(next?.reason || "New task did not appear after OK");
+    }
+    log("New task loaded after expired OK");
+    status = await probeAnnotationStatus();
+  }
+
+  if (state.taskIndex >= MAX_TASKS_PER_HIT) {
+    throw new Error("HIT already at 20/20 completed — nothing to run");
+  }
+
+  setPhase("prepare_done", `Ready — starting from completed ${state.taskIndex}/${MAX_TASKS_PER_HIT}`);
+  return status;
+}
+
 function assertRunning() {
   if (state.stopRequested) throw new Error("Stopped by user");
 }
@@ -335,13 +430,25 @@ async function runOneTask() {
   const sent = await sendToTab(gptId, "CHATGPT_SEND");
   if (!sent?.ok) throw new Error(sent?.reason || "send failed");
 
-  setPhase("wait_reply", "Waiting for ChatGPT reply…");
+  setPhase("wait_reply", "Waiting for ChatGPT (thinking/streaming)…");
   const reply = await sendToTab(gptId, "CHATGPT_WAIT_REPLY", {
     previousCount: before?.messageCount ?? 0,
+    timeoutMs: CHAT_REPLY_TIMEOUT_MS,
+    hardTimeoutMs: CHAT_REPLY_HARD_TIMEOUT_MS,
   });
-  if (!reply?.ok) throw new Error(reply?.reason || "no reply");
+  if (!reply?.ok) {
+    throw new Error(
+      `${reply?.reason || "no reply"}` +
+        (reply?.sawThinking ? " [saw Thinking]" : "") +
+        (reply?.sawStreaming ? " [saw streaming]" : "")
+    );
+  }
   state.lastReply = reply.text;
-  log(`Got reply (${reply.text.length} chars)`);
+  log(
+    `Got reply (${reply.text.length} chars) in ${Math.round((reply.waitedMs || 0) / 1000)}s` +
+      (reply.sawThinking ? ", after Thinking" : "") +
+      (reply.sawStreaming ? ", after streaming" : "")
+  );
 
   let parsed = parseEvaluationReply(reply.text);
   state.parseAttempts = parsed.ok ? 0 : 1;
@@ -429,23 +536,24 @@ async function runOneTask() {
 async function runLoop() {
   state.running = true;
   state.stopRequested = false;
-  state.taskIndex = 0;
+  // Keep state.taskIndex from side panel / probe (manual completions)
   emit();
 
   try {
     await ensureOffscreen();
     await ensureTabs();
-    log(`Started in ${state.mode} mode`);
+    await prepareSession();
+    log(`Started in ${state.mode} mode at completed ${state.taskIndex}/${MAX_TASKS_PER_HIT}`);
 
     while (!state.stopRequested && state.taskIndex < MAX_TASKS_PER_HIT) {
-      setPhase("task", `Starting task ${state.taskIndex + 1}/${MAX_TASKS_PER_HIT}`);
+      setPhase("task", `Working task ${state.taskIndex + 1}/${MAX_TASKS_PER_HIT}`);
       const result = await runOneTask();
 
       if (result?.hitComplete) {
         break;
       }
 
-      // Skipped Extra Low does not count as completed labeled task? User said skip pair and wait for new — that new pair is still within HIT. Count only successful submits.
+      // Extra Low skip waits for a replacement pair — do not count as completed.
       if (!result?.skipped) {
         state.taskIndex += 1;
         emit();
@@ -486,6 +594,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           emit();
         }
         return publicState();
+      }
+      case MSG.SET_COMPLETED: {
+        if (!state.running) {
+          const n = Number(payload?.completed);
+          if (Number.isFinite(n)) {
+            state.taskIndex = Math.max(0, Math.min(MAX_TASKS_PER_HIT, Math.floor(n)));
+            emit();
+          }
+        }
+        return publicState();
+      }
+      case MSG.PROBE_STATUS: {
+        await probeAnnotationStatus();
+        return { ok: true, state: publicState() };
       }
       case MSG.START: {
         if (state.running) return { ok: false, reason: "already running" };
