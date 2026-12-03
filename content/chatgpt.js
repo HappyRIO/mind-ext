@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.18";
+  const BUILD = "0.2.19";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -55,10 +55,15 @@
     const visibleParent = area.closest("[data-visible-attachments]") || area;
     const hasVisibleAttr = area.hasAttribute("data-visible-attachments") ||
       visibleParent?.hasAttribute?.("data-visible-attachments");
-    const items = area.querySelectorAll(
-      "img, [data-attachment], [data-testid*='attachment' i], button[aria-label*='Remove' i], button[aria-label*='remove' i]"
-    );
-    if (items.length) return items.length;
+    // Each tile has an <img> AND a remove button: take the max per kind, never the sum.
+    const counts = [
+      area.querySelectorAll("img").length,
+      area.querySelectorAll("button[aria-label*='remove' i]").length,
+      area.querySelectorAll("[data-attachment]").length,
+      area.querySelectorAll("[data-testid*='attachment' i]").length,
+    ];
+    const best = Math.max(...counts);
+    if (best) return best;
     return hasVisibleAttr ? Math.max(1, area.children.length) : area.children.length;
   }
 
@@ -411,6 +416,21 @@
       );
     if (stopBtn) return { busy: true, reason: "streaming" };
 
+    // Current builds may drop the testid. A visible "Stop…" control inside the
+    // composer form is the generate/think stop button (dictation excluded).
+    const form = findComposerForm();
+    if (form) {
+      const composerStop = [...form.querySelectorAll("button")].find((b) => {
+        const label = `${b.getAttribute("aria-label") || ""} ${b.getAttribute("data-testid") || ""}`;
+        return (
+          /\bstop\b/i.test(label) &&
+          !/dictat|record|voice|microphone|share/i.test(label) &&
+          b.offsetParent !== null
+        );
+      });
+      if (composerStop) return { busy: true, reason: "streaming" };
+    }
+
     // Live thinking/streaming indicator, scoped to the latest assistant turn only.
     const turn = lastAssistantTurn();
     if (turn) {
@@ -433,11 +453,21 @@
     };
   }
 
+  // A reply is only "done" once it contains the expected answer. While ChatGPT
+  // is thinking, the new assistant bubble already holds thinking/summary text
+  // that can sit unchanged for seconds; returning that caused parse failures.
+  const DEFAULT_EXPECT = ["Winner\\s*:", "Confidence\\s*:"];
+  // Without the expected answer, only give up after this much idle stability.
+  const UNEXPECTED_STABLE_MS = 45000;
+
   async function waitForNewReply(
     previousCount,
     timeoutMs = 10 * 60 * 1000,
-    hardTimeoutMs = 15 * 60 * 1000
+    hardTimeoutMs = 15 * 60 * 1000,
+    expect = DEFAULT_EXPECT
   ) {
+    const expectRes = (expect || []).map((src) => new RegExp(src, "i"));
+    const looksComplete = (t) => expectRes.every((re) => re.test(t));
     const start = Date.now();
     let idleDeadline = start + timeoutMs;
     const hardDeadline = start + hardTimeoutMs;
@@ -467,7 +497,8 @@
 
       if (count > previousCount && text.length > 20) {
         if (text === stableText) {
-          if (now - stableSince >= 1500) {
+          const needMs = looksComplete(text) ? 2500 : UNEXPECTED_STABLE_MS;
+          if (now - stableSince >= needMs) {
             const again = isChatgptBusy();
             if (again.busy) {
               idleDeadline = Math.min(hardDeadline, Date.now() + timeoutMs);
@@ -482,6 +513,7 @@
               sawStreaming,
               sawThinking,
               lastBusyReason,
+              complete: looksComplete(text),
             };
           }
         } else {
@@ -637,7 +669,8 @@
           return waitForNewReply(
             payload?.previousCount ?? getAssistantMessages().length,
             payload?.timeoutMs,
-            payload?.hardTimeoutMs
+            payload?.hardTimeoutMs,
+            payload?.expect
           );
         case "CHATGPT_PREPARE_AND_SEND":
           return prepareAndSend(payload || {});
