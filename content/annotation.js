@@ -249,23 +249,39 @@
       document.querySelector(SELECTORS.expirationOk) ||
       document.querySelector("#expirationModalOkBtn");
     if (!okBtn) return { ok: false, reason: "expiration OK button missing" };
-    okBtn.click();
-    return { ok: true };
+
+    try {
+      okBtn.focus();
+      okBtn.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, view: window })
+      );
+      okBtn.click();
+    } catch {
+      okBtn.click();
+    }
+    // Never force-reload — only click; the website handles navigation itself.
+    return { ok: true, clicked: true };
   }
 
   function getTimerInfo() {
     const text = textOf(document.querySelector(SELECTORS.timer));
-    // "The task expires in 6 minutes and 43 seconds."
+    // "The task expires in 6 minutes and 43 seconds." OR "Time is up!"
     const min = text.match(/(\d+)\s*minute/i);
     const sec = text.match(/(\d+)\s*second/i);
     const minutes = min ? Number(min[1]) : 0;
     const seconds = sec ? Number(sec[1]) : 0;
     const modalVisible = isExpirationModalVisible();
+    const timeIsUp = /time is up/i.test(text);
     return {
       text,
-      remainingMs: (minutes * 60 + seconds) * 1000,
-      expired: modalVisible || /expired/i.test(text) || remainingIsZero(minutes, seconds, text),
+      remainingMs: timeIsUp ? 0 : (minutes * 60 + seconds) * 1000,
+      expired:
+        modalVisible ||
+        timeIsUp ||
+        /expired/i.test(text) ||
+        remainingIsZero(minutes, seconds, text),
       modalVisible,
+      timeIsUp,
     };
   }
 
@@ -411,11 +427,20 @@
           return submitSelection();
         case "ANNOTATION_TIMER":
           return { ok: true, ...getTimerInfo() };
-        case "ANNOTATION_DISMISS_EXPIRE":
-          if (!isExpirationModalVisible()) {
-            return { ok: true, dismissed: false, reason: "modal not visible" };
+        case "ANNOTATION_DISMISS_EXPIRE": {
+          const visible = isExpirationModalVisible();
+          const timer = getTimerInfo();
+          // Also click OK when timer says Time is up even if modal detection is flaky
+          if (!visible && !timer.timeIsUp && !timer.expired) {
+            return { ok: true, dismissed: false, reason: "not expired" };
           }
-          return { ...dismissExpirationModal(), dismissed: true };
+          return {
+            ...dismissExpirationModal(),
+            dismissed: true,
+            modalVisible: visible,
+            timerText: timer.text,
+          };
+        }
         case "ANNOTATION_WAIT_NEXT":
           return waitUntilTaskChanges(payload?.fingerprint, payload?.timeoutMs);
         case "ANNOTATION_HIT_STATUS":

@@ -192,6 +192,16 @@ async function pingTab(tabId, type, timeoutMs = 2000) {
   });
 }
 
+function isLiveTaskTimer(timer = {}) {
+  const text = timer.text || "";
+  if (timer.modalVisible || timer.timeIsUp || timer.expired) return false;
+  if (/time is up/i.test(text)) return false;
+  // Live tasks usually show "expires in …"
+  if (/expires in/i.test(text) && timer.remainingMs > 0) return true;
+  // Or any non-empty timer that isn't expired
+  return Boolean(text) && !/expired|time is up/i.test(text);
+}
+
 /**
  * Poll for next annotation task from the background so a page reload
  * after #expirationModalOkBtn does not kill a long content-script await.
@@ -199,31 +209,73 @@ async function pingTab(tabId, type, timeoutMs = 2000) {
 async function waitForNextAnnotationTask(tabId, previousFingerprint, timeoutMs) {
   const start = Date.now();
   let clickedOk = false;
+  let lastLogAt = 0;
+  let lastClickAt = 0;
 
   while (Date.now() - start < timeoutMs) {
     assertRunning();
     try {
-      const fpRes = await sendToTab(tabId, "ANNOTATION_FINGERPRINT");
-      if (fpRes?.ok && fpRes.isAnnotationPage && fpRes.fingerprint) {
-        if (fpRes.fingerprint !== previousFingerprint) {
-          return {
-            ok: true,
-            fingerprint: fpRes.fingerprint,
-            waitedMs: Date.now() - start,
-            clickedOk,
-          };
-        }
+      const timer = await sendToTab(tabId, "ANNOTATION_TIMER", undefined, {
+        retries: 1,
+        timeoutMs: 2500,
+        injectTimeoutMs: 2500,
+      });
+      const fpRes = await sendToTab(tabId, "ANNOTATION_FINGERPRINT", undefined, {
+        retries: 1,
+        timeoutMs: 2500,
+        injectTimeoutMs: 2500,
+      });
+
+      const fp = fpRes?.fingerprint || "";
+      const fpChanged = Boolean(fp && fp !== previousFingerprint);
+      const live = isLiveTaskTimer(timer);
+
+      if (Date.now() - lastLogAt > 8000) {
+        lastLogAt = Date.now();
+        log(
+          `Wait-next: timer="${timer?.text || ""}" modal=${Boolean(timer?.modalVisible)} fpChanged=${fpChanged}`
+        );
+        setPhase(
+          state.phase === "skip_expire" ? "skip_expire" : "prepare_reload",
+          `Waiting for new task after OK… ${timer?.text || ""}`
+        );
       }
 
-      const dismissed = await sendToTab(tabId, "ANNOTATION_DISMISS_EXPIRE");
-      if (dismissed?.dismissed) {
-        clickedOk = true;
-        log('Clicked Task Expired "OK" (#expirationModalOkBtn) — waiting for reload…');
+      // Success: expire UI gone and task looks live / changed — never force-reload
+      if (!timer?.modalVisible && !timer?.timeIsUp && (fpChanged || live)) {
+        return {
+          ok: true,
+          fingerprint: fp || previousFingerprint,
+          waitedMs: Date.now() - start,
+          clickedOk,
+        };
+      }
+
+      const stillExpired =
+        timer?.modalVisible ||
+        timer?.timeIsUp ||
+        /time is up/i.test(timer?.text || "");
+
+      if (stillExpired) {
+        // Click OK only (no reload). Avoid hammering the button every loop.
+        if (Date.now() - lastClickAt > 5000) {
+          const dismissed = await sendToTab(
+            tabId,
+            "ANNOTATION_DISMISS_EXPIRE",
+            undefined,
+            { retries: 1, timeoutMs: 2500, injectTimeoutMs: 2500 }
+          );
+          if (dismissed?.dismissed) {
+            clickedOk = true;
+            lastClickAt = Date.now();
+            log('Clicked Task Expired "OK" — waiting for site to update (no forced reload)');
+          }
+        }
         await sleep(2000);
         continue;
       }
     } catch (err) {
-      // Expected during reload after OK
+      // Site may be navigating on its own after OK
       if (clickedOk) {
         await sleep(1500);
         continue;
@@ -233,7 +285,7 @@ async function waitForNextAnnotationTask(tabId, previousFingerprint, timeoutMs) 
     await sleep(2000);
   }
 
-  return { ok: false, reason: "timeout waiting for next task" };
+  return { ok: false, reason: "timeout waiting for next task after OK click" };
 }
 
 function looksLikeAnnotationUrl(url = "") {
