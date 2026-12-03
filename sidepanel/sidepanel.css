@@ -214,14 +214,44 @@ button.ghost {
   overflow: hidden;
 }
 
-.log-title {
+.log-header {
   flex: 0 0 auto;
-  padding: 6px 10px;
-  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 4px 10px;
   border-bottom: 1px solid var(--line);
+}
+
+.log-title {
+  color: var(--muted);
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.06em;
+}
+
+button.copy-log {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+button.copy-log:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+button.copy-log.copied {
+  color: var(--ok);
+  border-color: var(--ok);
 }
 
 .log {

@@ -15,26 +15,61 @@ const els = {
   btnConfirm: $("btnConfirm"),
   btnRetry: $("btnRetry"),
   btnProbe: $("btnProbe"),
+  btnCopyLog: $("btnCopyLog"),
   pageState: $("pageState"),
   expiredState: $("expiredState"),
   timerState: $("timerState"),
   detectedTask: $("detectedTask"),
 };
 
+let lastLogs = [];
+
 function send(type, payload) {
   return chrome.runtime.sendMessage({ type, payload });
 }
 
+function formatLogLine(entry) {
+  const time = new Date(entry.t).toLocaleTimeString();
+  const level = entry.level && entry.level !== "info" ? ` ${entry.level.toUpperCase()}` : "";
+  return `[${time}]${level} ${entry.message}`;
+}
+
 function renderLog(logs = []) {
+  lastLogs = Array.isArray(logs) ? logs : [];
   els.log.innerHTML = "";
-  for (const entry of logs.slice(-40)) {
+  for (const entry of lastLogs.slice(-40)) {
     const div = document.createElement("div");
     div.className = entry.level || "info";
-    const time = new Date(entry.t).toLocaleTimeString();
-    div.textContent = `[${time}] ${entry.message}`;
+    div.textContent = formatLogLine(entry);
     els.log.appendChild(div);
   }
   els.log.scrollTop = els.log.scrollHeight;
+}
+
+async function copyFullLog() {
+  const text = lastLogs.length
+    ? lastLogs.map(formatLogLine).join("\n")
+    : "(log empty)";
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Fallback when clipboard permission is blocked in the side panel
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+  els.btnCopyLog.classList.add("copied");
+  els.btnCopyLog.textContent = "Copied";
+  setTimeout(() => {
+    els.btnCopyLog.classList.remove("copied");
+    els.btnCopyLog.textContent = "Copy";
+  }, 1200);
 }
 
 function renderPageStatus(pageStatus) {
@@ -160,6 +195,15 @@ els.btnRetry.addEventListener("click", async () => {
 els.btnProbe.addEventListener("click", async () => {
   const res = await send(MSG.PROBE_STATUS);
   render(res?.state || (await send(MSG.GET_STATE)));
+});
+
+els.btnCopyLog.addEventListener("click", () => {
+  copyFullLog().catch(() => {
+    els.btnCopyLog.textContent = "Failed";
+    setTimeout(() => {
+      els.btnCopyLog.textContent = "Copy";
+    }, 1200);
+  });
 });
 
 document.querySelectorAll('input[name="mode"]').forEach((input) => {

@@ -51,7 +51,8 @@ function publicState() {
     status: state.status,
     taskIndex: state.taskIndex,
     maxTasks: MAX_TASKS_PER_HIT,
-    logs: state.logs.slice(-40),
+    // Full buffer for Copy; UI still renders the latest slice
+    logs: state.logs.slice(),
     lastParse: state.lastParse,
     lastReplyPreview: state.lastReply ? state.lastReply.slice(0, 500) : null,
     pendingConfirm: state.pendingConfirm,
