@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.19";
+  const BUILD = "0.2.23";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -383,6 +383,8 @@
         ...composerSnapshot(),
       };
     }
+    const before = newestAssistant();
+    window.__mindriftReplyBaseline = { node: before.node, text: before.text, at: Date.now() };
     btn.click();
     return { ok: true, method: "button", label: btn.getAttribute("aria-label") || "" };
   }
@@ -445,12 +447,60 @@
     return { busy: false, reason: null };
   }
 
+  const ASSISTANT_SELECTORS = [
+    "[data-chatgpt-assistant-response]",
+    '[data-markdown-text-style="assistant-message"]',
+    '[data-conversation-role="assistant"]',
+    '[data-message-author-role="assistant"]',
+  ].join(", ");
+
+  /** Text of the newest assistant reply, by position on the page. */
+  function newestAssistant() {
+    const nodes = [...document.querySelectorAll(ASSISTANT_SELECTORS)];
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const n = nodes[i];
+      // querySelectorAll is in document order; walk up to the outermost match
+      // so the whole reply (not one nested fragment) is read.
+      let turn = n;
+      let up = n.parentElement?.closest(ASSISTANT_SELECTORS);
+      while (up) {
+        turn = up;
+        up = up.parentElement?.closest(ASSISTANT_SELECTORS);
+      }
+      const body = turn.querySelector("[data-response-body]") || turn;
+      const text = (body.innerText || body.textContent || "").trim();
+      if (text && !/^(O\s+)?ChatGPT\s*(disse|said)?\s*:?\s*$/i.test(text)) {
+        return { node: turn, text };
+      }
+    }
+    return { node: null, text: "" };
+  }
+
   function latestAssistantText() {
-    const msgs = getAssistantMessages();
+    const newest = newestAssistant();
     return {
-      count: msgs.length,
-      text: msgs[msgs.length - 1] || "",
+      count: getAssistantMessages().length,
+      text: newest.text,
+      node: newest.node,
     };
+  }
+
+  /**
+   * Is the newest reply one that appeared after our Send? The message count is
+   * unreliable in long chats (ChatGPT drops old turns from the page; nested
+   * matches skew it), so also compare with the newest reply seen before Send.
+   */
+  function isNewReply(latest, previousCount) {
+    if (!latest.text) return false;
+    const base = window.__mindriftReplyBaseline;
+    if (base && base.at) {
+      if (latest.node && base.node && latest.node === base.node) {
+        // Same element: only new if it is a fresh turn ChatGPT reused (text changed)
+        return latest.text !== base.text && !latest.text.startsWith(base.text);
+      }
+      if (latest.text !== base.text) return true;
+    }
+    return latest.count > previousCount;
   }
 
   // A reply is only "done" once it contains the expected answer. While ChatGPT
@@ -459,6 +509,34 @@
   const DEFAULT_EXPECT = ["Winner\\s*:", "Confidence\\s*:"];
   // Without the expected answer, only give up after this much idle stability.
   const UNEXPECTED_STABLE_MS = 45000;
+  // Early answer: hold the same Winner+Confidence this long before accepting,
+  // so a token still streaming ("Confidence: Extra" -> "Extra High") settles.
+  const EARLY_ANSWER_HOLD_MS = 1200;
+
+  /**
+   * The answer block is at the top of the reply, e.g.
+   *   Winner: Image B (2nd candidate)
+   *   Confidence: High
+   * Returns a stable key once both lines are complete, else null.
+   * Mirrors shared/parse.js (content scripts cannot import modules).
+   */
+  function earlyAnswerKey(text) {
+    if (!text) return null;
+    const winner =
+      text.match(/Winner\s*:\s*\**\s*(Tie|Neither)\b/i) ||
+      text.match(/Winner\s*:\s*\**\s*Image\s*([AB])\b/i) ||
+      text.match(/Winner\s*:\s*\**\s*([AB])\b/i);
+    if (!winner) return null;
+    const after = text.slice(winner.index);
+    // Require a terminator after the level so a half-streamed word can't match.
+    const conf = after.match(
+      /Confidence\s*:\s*\**\s*(Extra\s+High|Extra\s+Low|High|Medium|Low)\b(?=\s*(?:\(|\*|\n|$|[.;,—-]))/i
+    );
+    if (!conf) return null;
+    // "Extra" may still be streaming toward "Extra High"/"Extra Low".
+    if (/Confidence\s*:\s*\**\s*Extra\s*$/i.test(after)) return null;
+    return `${winner[1].toUpperCase()}|${conf[1].replace(/\s+/g, " ").toLowerCase()}`;
+  }
 
   async function waitForNewReply(
     previousCount,
@@ -476,11 +554,43 @@
     let lastBusyReason = null;
     let stableText = "";
     let stableSince = 0;
+    let earlyKey = null;
+    let earlySince = 0;
 
     while (Date.now() < hardDeadline) {
       const now = Date.now();
       const activity = isChatgptBusy();
-      const { count, text } = latestAssistantText();
+      const latestNow = latestAssistantText();
+      const { count, text } = latestNow;
+      const fresh = isNewReply(latestNow, previousCount);
+
+      // Answer lines are at the top of the reply: take them as soon as they
+      // are complete instead of waiting for the rest of the reply to stream.
+      if (fresh) {
+        const key = earlyAnswerKey(text);
+        if (key && key === earlyKey) {
+          if (now - earlySince >= EARLY_ANSWER_HOLD_MS) {
+            const latest = latestAssistantText();
+            if (isNewReply(latest, previousCount) && earlyAnswerKey(latest.text) === key) {
+              return {
+                ok: true,
+                text: latest.text,
+                messageCount: latest.count,
+                waitedMs: Date.now() - start,
+                sawStreaming: sawStreaming || activity.reason === "streaming",
+                sawThinking,
+                lastBusyReason: activity.reason || lastBusyReason,
+                complete: true,
+                early: true,
+                stillGenerating: Boolean(activity.busy),
+              };
+            }
+          }
+        } else {
+          earlyKey = key;
+          earlySince = key ? now : 0;
+        }
+      }
 
       if (activity.busy) {
         lastBusyReason = activity.reason;
@@ -489,13 +599,13 @@
         idleDeadline = Math.min(hardDeadline, now + timeoutMs);
         stableText = "";
         stableSince = 0;
-        await sleep(700);
+        await sleep(earlyKey ? 400 : 700);
         continue;
       }
 
       if (now > idleDeadline) break;
 
-      if (count > previousCount && text.length > 20) {
+      if (fresh && text.length > 20) {
         if (text === stableText) {
           const needMs = looksComplete(text) ? 2500 : UNEXPECTED_STABLE_MS;
           if (now - stableSince >= needMs) {
@@ -559,12 +669,13 @@
 
     for (let i = 0; i < expected; i++) {
       const img = images[i];
+      const t0 = Date.now();
       const result = await pasteImage(
         img.base64,
         img.mime || "image/png",
         img.filename || `img-${i + 1}.png`
       );
-      attached.push({ index: i, ...result });
+      attached.push({ index: i, ms: Date.now() - t0, ...result, viaInput: undefined });
       if (!result.ok) {
         return {
           ok: false,

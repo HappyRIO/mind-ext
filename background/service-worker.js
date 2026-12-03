@@ -989,6 +989,10 @@ async function runOneTask() {
   log(
     `Pasted into ChatGPT composer (attachments=${paste.attachmentCount}/${images.length}, text=${paste.textLength} chars)`
   );
+  const perImage = (paste.attached || [])
+    .map((a) => `#${a.index + 1} ${a.method || "?"} ${Math.round((a.ms || 0) / 100) / 10}s`)
+    .join(", ");
+  if (perImage) log(`Paste timing: ${perImage}`);
 
   if (state.mode === MODES.STEP) {
     setPhase("confirm_paste", "Confirm paste looks correct, then Continue (or Retry).");
@@ -1041,7 +1045,12 @@ async function runOneTask() {
   log(
     `Got reply (${reply.text.length} chars) in ${Math.round((reply.waitedMs || 0) / 1000)}s` +
       (reply.sawThinking ? ", after Thinking" : "") +
-      (reply.sawStreaming ? ", after streaming" : "")
+      (reply.sawStreaming ? ", after streaming" : "") +
+      (reply.early
+        ? reply.stillGenerating
+          ? " — answer lines detected early, not waiting for the rest"
+          : " — answer lines detected"
+        : "")
   );
 
   let parsed = parseEvaluationReply(reply.text);
