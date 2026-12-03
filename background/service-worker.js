@@ -334,7 +334,19 @@ function isLiveTaskTimer(timer = {}) {
  * Poll for next annotation task from the background so a page reload
  * after #expirationModalOkBtn does not kill a long content-script await.
  */
-async function waitForNextAnnotationTask(tabId, previousFingerprint, timeoutMs) {
+/**
+ * requireChange: success ONLY when the task fingerprint differs from
+ * previousFingerprint. Use it after Submit and while waiting out a skipped
+ * task: right after Submit the OLD task is still on screen with a live timer,
+ * so "live/content ready" alone re-detected the same task and re-ran it.
+ * Without requireChange (expire-OK flows), a live task after OK is enough.
+ */
+async function waitForNextAnnotationTask(
+  tabId,
+  previousFingerprint,
+  timeoutMs,
+  { requireChange = false } = {}
+) {
   const start = Date.now();
   let clickedOk = false;
   let lastLogAt = 0;
@@ -363,20 +375,23 @@ async function waitForNextAnnotationTask(tabId, previousFingerprint, timeoutMs) 
         log(
           `Wait-next: timer="${timer?.text || page?.timerText || ""}" modal=${Boolean(timer?.modalVisible)} live=${liveTimer} content=${contentLive} fpChanged=${fpChanged}`
         );
-        setPhase(
-          state.phase === "skip_expire" ? "skip_expire" : "prepare_reload",
-          `Waiting for new task after OK… ${timer?.text || page?.timerText || ""}`
-        );
+        if (state.phase !== "skip_expire" && state.phase !== "next") {
+          setPhase(
+            "prepare_reload",
+            `Waiting for new task after OK… ${timer?.text || page?.timerText || ""}`
+          );
+        }
       }
 
       // Live countdown, or ready task UI without a visible expire modal.
       // Sticky "Time is up!" text alone must not block when the page already
       // shows prompt + images (common false-stuck prepare_reload case).
-      if (
-        liveTimer ||
-        (contentLive && !timer?.modalVisible) ||
-        (fpChanged && contentLive)
-      ) {
+      const detected = requireChange
+        ? fpChanged && contentLive && !timer?.modalVisible
+        : liveTimer ||
+          (contentLive && !timer?.modalVisible) ||
+          (fpChanged && contentLive);
+      if (detected) {
         log(
           `New/live task detected (timer="${timer?.text || page?.timerText || ""}" content=${contentLive} modal=${Boolean(timer?.modalVisible)})`
         );
@@ -866,6 +881,13 @@ async function runOneTask() {
   const annId = state.annotationTabId;
   const gptId = state.chatgptTabId;
 
+  // New task: drop the previous task's reply/parse so the panel doesn't show
+  // a stale "Winner: …" while this task is still pasting / thinking.
+  state.lastReply = null;
+  state.lastParse = null;
+  state.parseAttempts = 0;
+  emit();
+
   setPhase(
     "wait_images",
     `Task ${state.taskIndex + 1}: checking image/prompt load every ${IMAGE_LOAD_POLL_MS / 1000}s…`
@@ -1065,7 +1087,8 @@ async function runOneTask() {
     const wait = await waitForNextAnnotationTask(
       annId,
       extract.fingerprint,
-      16 * 60 * 1000
+      16 * 60 * 1000,
+      { requireChange: true }
     );
     if (!wait?.ok) throw new Error(wait?.reason || "expire wait failed");
     log(`New task appeared after skip (${why})`);
@@ -1101,7 +1124,9 @@ async function runOneTask() {
 
   // Wait for next task or hit end (background poll survives expire-modal reload)
   setPhase("next", "Waiting for next task…");
-  const next = await waitForNextAnnotationTask(annId, fpBefore, 120000);
+  const next = await waitForNextAnnotationTask(annId, fpBefore, 120000, {
+    requireChange: true,
+  });
 
   if (!next?.ok) {
     try {
@@ -1144,6 +1169,22 @@ async function runLoop() {
       if (!result?.skipped) {
         state.taskIndex += 1;
         emit();
+      }
+
+      // Refresh page status (Detected task / timer / progress) for the new task;
+      // otherwise the panel keeps showing what was read at Start.
+      const fresh = await probeAnnotationStatus();
+      const p = fresh?.progress;
+      if (p && Number.isFinite(p.completed)) {
+        log(`Next task on page: Task ${p.current}/${p.total} (done ${p.completed})`);
+        if (p.completed !== state.taskIndex) {
+          log(
+            `Completed count synced from page: ${state.taskIndex} → ${p.completed}`,
+            "warn"
+          );
+          state.taskIndex = Math.min(MAX_TASKS_PER_HIT, Math.max(0, p.completed));
+          emit();
+        }
       }
 
       if (state.taskIndex >= MAX_TASKS_PER_HIT) break;
