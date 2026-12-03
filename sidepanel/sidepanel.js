@@ -121,8 +121,15 @@ function render(state) {
 }
 
 els.btnStart.addEventListener("click", async () => {
-  await send(MSG.START);
-  render(await send(MSG.GET_STATE));
+  try {
+    const res = await send(MSG.START);
+    if (res?.reason) {
+      els.status.textContent = res.reason;
+    }
+    render(res?.state || (await send(MSG.GET_STATE)));
+  } catch (err) {
+    els.status.textContent = String(err?.message || err);
+  }
 });
 
 els.btnStop.addEventListener("click", async () => {

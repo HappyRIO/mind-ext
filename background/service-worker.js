@@ -191,15 +191,48 @@ async function waitForNextAnnotationTask(tabId, previousFingerprint, timeoutMs) 
   return { ok: false, reason: "timeout waiting for next task" };
 }
 
+function looksLikeAnnotationUrl(url = "") {
+  return (
+    /azurewebsites\.net/i.test(url) ||
+    /projectId=sr_metareranker/i.test(url) ||
+    /label-exhed/i.test(url)
+  );
+}
+
 async function findAnnotationTab() {
   const tabs = await chrome.tabs.query({});
-  for (const tab of tabs) {
+  const ranked = [...tabs].sort((a, b) => {
+    const as = looksLikeAnnotationUrl(a.url) ? 0 : 1;
+    const bs = looksLikeAnnotationUrl(b.url) ? 0 : 1;
+    return as - bs;
+  });
+
+  for (const tab of ranked) {
     if (!tab.id || !tab.url || tab.url.startsWith("chrome://")) continue;
     try {
       const res = await sendToTab(tab.id, "ANNOTATION_PING");
       if (res?.ok && res.isAnnotationPage) return tab;
+      // URL looks right but DOM ping failed — still try page status
+      if (looksLikeAnnotationUrl(tab.url)) {
+        const status = await sendToTab(tab.id, "ANNOTATION_PAGE_STATUS");
+        if (status?.ok && (status.isAnnotationPage || status.modalVisible || status.expired)) {
+          return tab;
+        }
+        // Last resort: trust the known host so Start can click Expired OK
+        return tab;
+      }
     } catch {
-      // ignore
+      if (looksLikeAnnotationUrl(tab.url)) {
+        try {
+          await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            files: ["content/annotation.js"],
+          });
+          return tab;
+        } catch {
+          // keep searching
+        }
+      }
     }
   }
   return null;
@@ -553,14 +586,16 @@ async function runOneTask() {
 }
 
 async function runLoop() {
+  // running/stop flags may already be set by START handler
   state.running = true;
   state.stopRequested = false;
-  // Keep state.taskIndex from side panel / probe (manual completions)
   emit();
 
   try {
     await ensureOffscreen();
+    setPhase("starting", "Locating annotation page + ChatGPT tab…");
     await ensureTabs();
+    log(`Tabs ready — annotation=${state.annotationTabId}, chatgpt=${state.chatgptTabId}`);
     await prepareSession();
     log(`Started in ${state.mode} mode at completed ${state.taskIndex}/${MAX_TASKS_PER_HIT}`);
 
@@ -629,9 +664,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return { ok: true, state: publicState() };
       }
       case MSG.START: {
-        if (state.running) return { ok: false, reason: "already running" };
+        if (state.running) return { ok: false, reason: "already running", state: publicState() };
+        state.running = true;
+        state.stopRequested = false;
+        setPhase("starting", "Starting… finding annotation + ChatGPT tabs");
+        log("Start clicked");
         runLoop();
-        return { ok: true };
+        return { ok: true, state: publicState() };
       }
       case MSG.STOP: {
         state.stopRequested = true;

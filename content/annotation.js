@@ -18,12 +18,26 @@
   };
 
   function isAnnotationPage() {
-    return Boolean(
+    // Full task UI
+    if (
       document.querySelector(SELECTORS.prompt) &&
-        document.querySelector(SELECTORS.img1) &&
-        document.querySelector(SELECTORS.img2) &&
-        document.querySelector(SELECTORS.submit)
-    );
+      document.querySelector(SELECTORS.img1) &&
+      document.querySelector(SELECTORS.img2) &&
+      document.querySelector(SELECTORS.submit)
+    ) {
+      return true;
+    }
+    // Expired / partial UI still counts — form + submit or HIT counter
+    if (document.querySelector(SELECTORS.form) && document.querySelector(SELECTORS.submit)) {
+      return true;
+    }
+    if (document.querySelector(SELECTORS.expirationOk) && document.querySelector(SELECTORS.expirationModal)) {
+      return true;
+    }
+    const bodyText = document.body?.innerText || "";
+    if (/Tasks Completed in this HIT/i.test(bodyText)) return true;
+    if (/Generated image 1/i.test(bodyText) && /Generated image 2/i.test(bodyText)) return true;
+    return false;
   }
 
   function sleep(ms) {
@@ -197,18 +211,40 @@
 
   function isExpirationModalVisible() {
     const modal = document.querySelector(SELECTORS.expirationModal);
-    if (!modal) {
-      // Fallback: title text only
-      return Boolean(
-        [...document.querySelectorAll(".modal-title")].some((el) =>
-          /Task Expired/i.test(textOf(el))
-        )
-      );
+    const okBtn = document.querySelector(SELECTORS.expirationOk);
+
+    // Only treat as visible when the Bootstrap modal is actually shown.
+    // The Task Expired markup stays in the DOM even when hidden — do NOT
+    // match on title text alone or we false-trigger forever.
+    if (modal) {
+      if (modal.classList.contains("show")) return true;
+      if (modal.getAttribute("aria-hidden") === "false") return true;
+      const style = getComputedStyle(modal);
+      if (
+        style.display !== "none" &&
+        style.visibility !== "hidden" &&
+        Number(style.opacity || "1") > 0.01
+      ) {
+        // Confirm dialog is in the viewport / interactable
+        const rect = modal.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) return true;
+      }
     }
-    if (modal.classList.contains("show")) return true;
-    if (modal.getAttribute("aria-hidden") === "false") return true;
-    const style = getComputedStyle(modal);
-    return style.display !== "none" && style.visibility !== "hidden";
+
+    if (okBtn) {
+      const style = getComputedStyle(okBtn);
+      const rect = okBtn.getBoundingClientRect();
+      if (
+        style.display !== "none" &&
+        style.visibility !== "hidden" &&
+        rect.width > 0 &&
+        rect.height > 0
+      ) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   function dismissExpirationModal() {
@@ -290,43 +326,40 @@
     const headerStrong = textOf(
       document.querySelector(".card-body > .d-flex strong, .card-body strong")
     );
-    const snippets = [
-      headerStrong,
-      textOf(document.querySelector(".navbar-brand")),
-      textOf(document.body).slice(0, 2500),
-    ].filter(Boolean);
+    const bodyHead = textOf(document.body).slice(0, 4000);
+    const snippets = [headerStrong, bodyHead].filter(Boolean);
+
+    // Preferred live label: "Tasks Completed in this HIT: 1/20"
+    for (const t of snippets) {
+      const m = t.match(/Tasks\s+Completed\s+in\s+this\s+HIT:\s*(\d+)\s*\/\s*(\d+)/i);
+      if (m) {
+        const completed = Number(m[1]);
+        const total = Number(m[2]);
+        return {
+          current: Math.min(total, completed + 1),
+          total,
+          completed,
+          source: "hit-completed",
+          headerText: headerStrong || m[0],
+        };
+      }
+    }
 
     for (const t of snippets) {
-      let m = t.match(/Task\s*#?\s*(\d+)\s*(?:of|\/)\s*(\d+)/i);
+      const m = t.match(/Task\s*#?\s*(\d+)\s*(?:of|\/)\s*(\d+)/i);
       if (m) {
         const current = Number(m[1]);
         const total = Number(m[2]);
         return {
           current,
           total,
-          // "Task 8 of 20" means currently on 8 → 7 already completed
           completed: Math.max(0, current - 1),
           source: "task-of",
           headerText: headerStrong || m[0],
         };
       }
-      m = t.match(/(\d+)\s*\/\s*(\d+)\s*(?:tasks?|completed)?/i);
-      if (m) {
-        const a = Number(m[1]);
-        const b = Number(m[2]);
-        // Prefer "completed/total" reading when labeled, else treat as current/total
-        if (/completed/i.test(m[0])) {
-          return { current: a + 1, total: b, completed: a, source: "completed-slash", headerText: headerStrong || m[0] };
-        }
-        return {
-          current: a,
-          total: b,
-          completed: Math.max(0, a - 1),
-          source: "slash",
-          headerText: headerStrong || m[0],
-        };
-      }
     }
+
     return {
       current: null,
       total: 20,
