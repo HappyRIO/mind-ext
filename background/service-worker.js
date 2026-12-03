@@ -201,18 +201,61 @@ async function ensureChatgptReady(tabId) {
   }
 
   setPhase(state.phase || "paste", "Connecting to ChatGPT…");
-  await wakeTab(tabId);
+  const tab = await wakeTab(tabId);
 
   try {
     await injectContentScript(tabId, ["content/chatgpt.js"], 12000);
     return await ping(5000, "chatgpt ping after inject timeout");
   } catch (err) {
-    throw new Error(
-      `ChatGPT content script not reachable (${err?.message || err}). ` +
-        "After reloading this extension, manually refresh the chatgpt.com tab once, then Start again."
+    log(
+      `ChatGPT inject in background failed (${err?.message || err}; frozen=${Boolean(tab?.frozen)} status=${tab?.status}) — bringing tab to front once…`,
+      "warn"
     );
   }
+
+  // Chrome freezes hidden tabs; executeScript then hangs until the page runs
+  // again. Showing the tab unfreezes it. No reload — chat state is kept.
+  let previousTabId = null;
+  try {
+    const [prev] = await chrome.tabs.query({ active: true, windowId: tab.windowId });
+    if (prev && prev.id !== tabId) previousTabId = prev.id;
+    await chrome.tabs.update(tabId, { active: true });
+    await sleep(800);
+    await injectContentScript(tabId, ["content/chatgpt.js"], 15000);
+    const res = await ping(5000, "chatgpt ping after foreground inject timeout");
+    log("ChatGPT content script connected after bringing tab to front");
+    return res;
+  } catch (err) {
+    throw new Error(
+      `ChatGPT content script not reachable (${err?.message || err}). ` +
+        "Manually refresh the chatgpt.com tab once, then Start again."
+    );
+  } finally {
+    if (previousTabId != null) {
+      chrome.tabs.update(previousTabId, { active: true }).catch(() => {});
+    }
+  }
 }
+
+/** After install/reload, old content scripts are orphaned: re-attach to open ChatGPT tabs. */
+async function reinjectChatgptTabs() {
+  const tabs = await chrome.tabs.query({
+    url: ["https://chatgpt.com/*", "https://chat.openai.com/*"],
+  });
+  await Promise.all(
+    tabs
+      .filter((t) => !t.discarded)
+      .map((t) =>
+        injectContentScript(t.id, ["content/chatgpt.js"], 8000).catch((err) =>
+          log(`Re-inject into ChatGPT tab ${t.id} skipped: ${err?.message || err}`, "warn")
+        )
+      )
+  );
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  reinjectChatgptTabs().catch(() => {});
+});
 
 async function sendToTab(tabId, type, payload, options = {}) {
   const isChatgpt = type.startsWith("CHATGPT_");

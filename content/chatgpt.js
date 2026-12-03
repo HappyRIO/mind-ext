@@ -1,6 +1,8 @@
 (() => {
-  const BUILD = "0.2.16";
-  if (window.__mindriftChatgptBuild === BUILD) return;
+  // Always (re)bind: after "Reload extension" the old listener is orphaned even
+  // when BUILD is unchanged, so a same-BUILD early return left no listener.
+  // The previous handler is removed below before the new one is added.
+  const BUILD = "0.2.17";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
