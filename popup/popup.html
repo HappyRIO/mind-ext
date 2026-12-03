@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mindrift Assistant</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">Mindrift</div>
+      <div class="subtitle">Annotation Assistant</div>
+    </header>
+
+    <section class="modes">
+      <label class="mode">
+        <input type="radio" name="mode" value="step" />
+        <span>Step</span>
+      </label>
+      <label class="mode">
+        <input type="radio" name="mode" value="half-auto" />
+        <span>Half-auto</span>
+      </label>
+      <label class="mode">
+        <input type="radio" name="mode" value="auto" />
+        <span>Auto</span>
+      </label>
+    </section>
+
+    <section class="status-card">
+      <div class="row">
+        <span class="label">Phase</span>
+        <span id="phase">idle</span>
+      </div>
+      <div class="row">
+        <span class="label">Tasks</span>
+        <span id="tasks">0 / 20</span>
+      </div>
+      <p id="status" class="status-text">Idle</p>
+      <pre id="parse" class="parse hidden"></pre>
+    </section>
+
+    <section class="actions">
+      <button id="btnStart" class="primary">Start</button>
+      <button id="btnStop" class="danger" disabled>Stop</button>
+    </section>
+
+    <section id="confirmBar" class="confirm hidden">
+      <p id="confirmText">Waiting for confirm…</p>
+      <div class="confirm-actions">
+        <button id="btnRetry" class="ghost">Retry</button>
+        <button id="btnConfirm" class="primary">Confirm</button>
+      </div>
+    </section>
+
+    <section class="log-wrap">
+      <div class="log-title">Log</div>
+      <div id="log" class="log"></div>
+    </section>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

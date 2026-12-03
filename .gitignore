@@ -1,0 +1,10 @@
+# Large local captures (GitHub 100MB file limit)
+docs/*.mhtml
+docs/*.MHTML
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.log
+.idea/
+.vscode/
