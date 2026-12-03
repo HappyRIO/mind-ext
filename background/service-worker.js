@@ -416,18 +416,91 @@ async function findChatgptTab() {
   return preferred[0] || null;
 }
 
-async function fetchImageAsBase64(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`image fetch failed ${res.status}`);
-  const mime = res.headers.get("content-type") || "image/png";
-  const buf = await res.arrayBuffer();
+function arrayBufferToBase64(buf) {
   const bytes = new Uint8Array(buf);
   let binary = "";
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-  return { base64: btoa(binary), mime: mime.split(";")[0] };
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }
 
-async function buildImagePayload(extract) {
+async function fetchImageAsBase64(url, referer) {
+  if (!url || url.startsWith("blob:")) {
+    throw new Error(`cannot fetch ${String(url).slice(0, 32)} from worker (use page capture)`);
+  }
+
+  let lastErr;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: "GET",
+        credentials: "omit",
+        redirect: "follow",
+        cache: "no-cache",
+        headers: {
+          Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+          ...(referer ? { Referer: referer } : {}),
+        },
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const mime = (res.headers.get("content-type") || "image/png").split(";")[0];
+      const buf = await res.arrayBuffer();
+      if (!buf.byteLength) throw new Error("empty body");
+      return { base64: arrayBufferToBase64(buf), mime };
+    } catch (err) {
+      lastErr = err;
+      await sleep(300 * attempt);
+    }
+  }
+  throw new Error(
+    `${lastErr?.message || lastErr} | url=${String(url).slice(0, 120)}`
+  );
+}
+
+async function buildImagePayload(extract, annotationTabId) {
+  // 1) Capture from the annotation page first (handles blob: and already-decoded imgs)
+  if (annotationTabId) {
+    try {
+      const exported = await sendToTab(annotationTabId, "ANNOTATION_EXPORT_IMAGES", undefined, {
+        retries: 2,
+        timeoutMs: 60000,
+        injectTimeoutMs: 4000,
+      });
+      if (exported?.ok && Array.isArray(exported.images)) {
+        const images = [...exported.images];
+        for (const pending of exported.pendingRemote || []) {
+          log(
+            `Page capture missed ${pending.filename} (${pending.reason}) — remote fetch…`,
+            "warn"
+          );
+          const remote = await fetchImageAsBase64(pending.src, exported.pageUrl || extract.url);
+          images[pending.index] = {
+            base64: remote.base64,
+            mime: remote.mime,
+            filename: pending.filename,
+            method: "remote",
+            src: pending.src,
+          };
+        }
+        if (images.some((img) => !img?.base64)) {
+          throw new Error("some images still missing after page capture + remote fetch");
+        }
+        log(
+          `Captured ${images.length} images from page (${images.map((i) => i.method).join(", ")})`
+        );
+        return images.map(({ base64, mime, filename }) => ({ base64, mime, filename }));
+      }
+      log(`Page image export unavailable: ${exported?.reason || "unknown"}`, "warn");
+    } catch (err) {
+      log(`Page image export failed: ${err?.message || err}`, "warn");
+    }
+  }
+
+  // 2) Fallback: fetch by URL from the extension worker
   const urls = [...(extract.references || []), extract.imageA, extract.imageB];
   const images = [];
   for (let i = 0; i < urls.length; i++) {
@@ -437,8 +510,9 @@ async function buildImagePayload(extract) {
         : i === urls.length - 2
           ? "image-A.png"
           : "image-B.png";
-    log(`Fetching image ${i + 1}/${urls.length}: ${label}`);
-    const { base64, mime } = await fetchImageAsBase64(urls[i]);
+    const url = urls[i];
+    log(`Fetching image ${i + 1}/${urls.length}: ${label} (${String(url).slice(0, 80)}…)`);
+    const { base64, mime } = await fetchImageAsBase64(url, extract.url);
     images.push({ base64, mime, filename: label });
   }
   return images;
@@ -656,7 +730,7 @@ async function runOneTask() {
 
   assertRunning();
   setPhase("fetch_images", "Downloading images for ChatGPT paste…");
-  const images = await buildImagePayload(extract);
+  const images = await buildImagePayload(extract, annId);
 
   // Step 1: paste into ChatGPT
   assertRunning();

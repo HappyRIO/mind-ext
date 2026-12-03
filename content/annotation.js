@@ -48,13 +48,127 @@
     return (el?.innerText || el?.textContent || "").trim();
   }
 
-  function collectReferenceImageUrls() {
+  function collectReferenceImages() {
     const root = document.querySelector(SELECTORS.hintsList);
     if (!root) return [];
-    const imgs = [...root.querySelectorAll("img")];
-    return imgs
-      .map((img) => img.currentSrc || img.src)
-      .filter((src) => src && !src.startsWith("data:image/svg"));
+    return [...root.querySelectorAll("img")].filter((img) => {
+      const src = img.currentSrc || img.src || "";
+      return src && !src.startsWith("data:image/svg");
+    });
+  }
+
+  function collectReferenceImageUrls() {
+    return collectReferenceImages().map((img) => img.currentSrc || img.src);
+  }
+
+  function dataUrlToParts(dataUrl) {
+    const m = /^data:([^;,]+)?(;base64)?,(.*)$/i.exec(dataUrl);
+    if (!m) return null;
+    return {
+      mime: m[1] || "image/png",
+      base64: m[2] ? m[3] : btoa(unescape(encodeURIComponent(m[3]))),
+    };
+  }
+
+  async function captureImgElement(img) {
+    const src = img?.currentSrc || img?.src || "";
+    if (!src) return { ok: false, reason: "empty src" };
+
+    if (src.startsWith("data:")) {
+      const parts = dataUrlToParts(src);
+      if (!parts) return { ok: false, reason: "bad data url" };
+      return { ok: true, ...parts, src: src.slice(0, 64), method: "data-url" };
+    }
+
+    // Prefer bitmap/canvas from the already-loaded element.
+    // Critical for blob: URLs (not fetchable from the extension worker).
+    try {
+      const bitmap = await createImageBitmap(img);
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(bitmap, 0, 0);
+      bitmap.close?.();
+      const dataUrl = canvas.toDataURL("image/png");
+      const parts = dataUrlToParts(dataUrl);
+      if (!parts) return { ok: false, reason: "canvas encode failed", src };
+      return { ok: true, ...parts, src, method: "bitmap" };
+    } catch (err) {
+      // fall through — may be tainted canvas / unsupported
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = img.naturalWidth || img.width;
+        canvas.height = img.naturalHeight || img.height;
+        if (canvas.width < 2 || canvas.height < 2) {
+          return { ok: false, reason: "image has no dimensions", src };
+        }
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0);
+        const dataUrl = canvas.toDataURL("image/png");
+        const parts = dataUrlToParts(dataUrl);
+        if (!parts) return { ok: false, reason: "canvas encode failed", src };
+        return { ok: true, ...parts, src, method: "canvas" };
+      } catch (err2) {
+        return {
+          ok: false,
+          reason: String(err2?.message || err?.message || err2),
+          src,
+          needsRemoteFetch: /^https?:/i.test(src),
+        };
+      }
+    }
+  }
+
+  async function exportTaskImages() {
+    const refs = collectReferenceImages();
+    const imgA = document.querySelector(SELECTORS.img1);
+    const imgB = document.querySelector(SELECTORS.img2);
+    const list = [
+      ...refs.map((img, i) => ({ img, filename: `reference-${i + 1}.png` })),
+      { img: imgA, filename: "image-A.png" },
+      { img: imgB, filename: "image-B.png" },
+    ];
+
+    const images = [];
+    const pendingRemote = [];
+    for (let i = 0; i < list.length; i++) {
+      const { img, filename } = list[i];
+      if (!img) {
+        return { ok: false, reason: `missing image element for ${filename}` };
+      }
+      const captured = await captureImgElement(img);
+      if (captured.ok) {
+        images.push({
+          base64: captured.base64,
+          mime: captured.mime || "image/png",
+          filename,
+          method: captured.method,
+          src: captured.src,
+        });
+      } else if (captured.needsRemoteFetch) {
+        pendingRemote.push({
+          index: images.length,
+          filename,
+          src: captured.src,
+          reason: captured.reason,
+        });
+        images.push(null); // placeholder
+      } else {
+        return {
+          ok: false,
+          reason: `capture failed for ${filename}: ${captured.reason}`,
+          src: captured.src,
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      images,
+      pendingRemote,
+      pageUrl: location.href,
+    };
   }
 
   function taskFingerprint() {
@@ -447,6 +561,8 @@
           return detectHitComplete();
         case "ANNOTATION_FINGERPRINT":
           return { ok: true, fingerprint: taskFingerprint(), isAnnotationPage: isAnnotationPage() };
+        case "ANNOTATION_EXPORT_IMAGES":
+          return exportTaskImages();
         default:
           return { ok: false, reason: `unknown type ${type}` };
       }
