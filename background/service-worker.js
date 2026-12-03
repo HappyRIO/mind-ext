@@ -70,10 +70,77 @@ function log(message, level = "info") {
   emit();
 }
 
+/**
+ * Which tab to show for each phase while running:
+ * website for waiting / reading the task / selecting / submitting,
+ * ChatGPT for pasting / sending / waiting for and reviewing the reply.
+ * Showing the working tab also stops Chrome throttling it in the background.
+ */
+const ANNOTATION_PHASES = new Set([
+  "prepare",
+  "prepare_expire",
+  "prepare_reload",
+  "task",
+  "wait_images",
+  "extract",
+  "fetch_images",
+  "skip_expire",
+  "select",
+  "confirm_select",
+  "confirm_submit",
+  "submit",
+  "next",
+]);
+const CHATGPT_PHASES = new Set([
+  "paste",
+  "confirm_paste",
+  "send",
+  "wait_reply",
+  "confirm_retry_parse",
+  "confirm_answer",
+]);
+
+let lastShownTabId = null;
+let showTabChain = Promise.resolve();
+
+function tabIdForPhase(phase) {
+  if (ANNOTATION_PHASES.has(phase)) return state.annotationTabId;
+  if (CHATGPT_PHASES.has(phase)) return state.chatgptTabId;
+  return null;
+}
+
+async function showTab(tabId) {
+  if (!tabId) return;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.active) await chrome.tabs.update(tabId, { active: true });
+    const win = await chrome.windows.get(tab.windowId);
+    if (win?.state === "minimized") {
+      await chrome.windows.update(tab.windowId, { state: "normal" });
+    }
+    if (lastShownTabId !== tabId) {
+      lastShownTabId = tabId;
+      // Let the page become visible and un-throttled before we drive it.
+      await sleep(300);
+    }
+  } catch {
+    // Tab closed / window gone — the next step will report it.
+  }
+}
+
+/** Switch to the tab for this phase; awaitable, switches never overlap. */
+function showTabForPhase(phase = state.phase) {
+  const tabId = state.running ? tabIdForPhase(phase) : null;
+  if (!tabId) return showTabChain;
+  showTabChain = showTabChain.then(() => showTab(tabId));
+  return showTabChain;
+}
+
 function setPhase(phase, status) {
   state.phase = phase;
   if (status) state.status = status;
   emit();
+  showTabForPhase(phase);
 }
 
 function sleep(ms) {
@@ -231,7 +298,8 @@ async function ensureChatgptReady(tabId) {
         "Manually refresh the chatgpt.com tab once, then Start again."
     );
   } finally {
-    if (previousTabId != null) {
+    // During ChatGPT phases the ChatGPT tab should stay in front.
+    if (previousTabId != null && !CHATGPT_PHASES.has(state.phase)) {
       chrome.tabs.update(previousTabId, { active: true }).catch(() => {});
     }
   }
@@ -910,6 +978,7 @@ async function runOneTask() {
 
   assertRunning();
   setPhase("extract", `Task ${state.taskIndex + 1}: extracting prompt & images…`);
+  await showTabForPhase("extract");
   const extract = await sendToTab(annId, "ANNOTATION_EXTRACT");
   if (!extract?.ok) throw new Error(extract?.reason || "extract failed");
   state.lastExtract = extract;
@@ -956,6 +1025,7 @@ async function runOneTask() {
 
   assertRunning();
   setPhase("paste", "Pasting prompt + images into ChatGPT…");
+  await showTabForPhase("paste");
   // Multi-image paste + uploads can take minutes; don't use the short default.
   const paste = await sendToTab(
     gptId,
@@ -1106,6 +1176,7 @@ async function runOneTask() {
 
   assertRunning();
   setPhase("select", `Selecting Image ${parsed.choice} on annotation page…`);
+  await showTabForPhase("select");
   const sel = await sendToTab(annId, "ANNOTATION_SELECT", { choice: parsed.choice });
   if (!sel?.ok) throw new Error(sel?.reason || "select failed");
   log(`Selected Image ${parsed.choice}`);
