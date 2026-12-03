@@ -426,48 +426,103 @@ function arrayBufferToBase64(buf) {
   return btoa(binary);
 }
 
+async function ensureImageCorsUnlock() {
+  // Let the annotation page fetch/canvas-export cross-origin proxy images.
+  const rules = [
+    {
+      id: 9001,
+      priority: 1,
+      action: {
+        type: "modifyHeaders",
+        responseHeaders: [
+          { header: "Access-Control-Allow-Origin", operation: "set", value: "*" },
+          { header: "Access-Control-Allow-Methods", operation: "set", value: "GET, OPTIONS" },
+          { header: "Access-Control-Allow-Headers", operation: "set", value: "*" },
+          { header: "Cross-Origin-Resource-Policy", operation: "set", value: "cross-origin" },
+        ],
+      },
+      condition: {
+        urlFilter: "||pulsar-eec.workers.dev^",
+        resourceTypes: ["image", "xmlhttprequest", "media", "other"],
+      },
+    },
+    {
+      id: 9002,
+      priority: 1,
+      action: {
+        type: "modifyHeaders",
+        responseHeaders: [
+          { header: "Access-Control-Allow-Origin", operation: "set", value: "*" },
+          { header: "Cross-Origin-Resource-Policy", operation: "set", value: "cross-origin" },
+        ],
+      },
+      condition: {
+        urlFilter: "||azurewebsites.net^",
+        resourceTypes: ["image", "xmlhttprequest", "media", "other"],
+      },
+    },
+  ];
+
+  try {
+    await chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds: rules.map((r) => r.id),
+      addRules: rules,
+    });
+    log("Image CORS unlock rules installed");
+  } catch (err) {
+    log(`Image CORS unlock failed: ${err?.message || err}`, "warn");
+  }
+}
+
 async function fetchImageAsBase64(url, referer) {
   if (!url || url.startsWith("blob:")) {
     throw new Error(`cannot fetch ${String(url).slice(0, 32)} from worker (use page capture)`);
   }
 
+  let cookieHeader = "";
+  try {
+    const cookies = await chrome.cookies.getAll({ url });
+    cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+  } catch {
+    // cookies permission / host may be unavailable
+  }
+
   let lastErr;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
+      // Avoid custom headers that force preflights; cookies only when present.
+      const headers = {};
+      if (cookieHeader) headers.Cookie = cookieHeader;
+
       const res = await fetch(url, {
         method: "GET",
-        credentials: "omit",
+        credentials: cookieHeader ? "include" : "omit",
         redirect: "follow",
-        cache: "no-cache",
-        headers: {
-          Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-          ...(referer ? { Referer: referer } : {}),
-        },
+        cache: "no-store",
+        headers,
       });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const mime = (res.headers.get("content-type") || "image/png").split(";")[0];
       const buf = await res.arrayBuffer();
       if (!buf.byteLength) throw new Error("empty body");
       return { base64: arrayBufferToBase64(buf), mime };
     } catch (err) {
       lastErr = err;
-      await sleep(300 * attempt);
+      await sleep(350 * attempt);
     }
   }
-  throw new Error(
-    `${lastErr?.message || lastErr} | url=${String(url).slice(0, 120)}`
-  );
+  throw new Error(`${lastErr?.message || lastErr} | url=${String(url).slice(0, 160)}`);
 }
 
 async function buildImagePayload(extract, annotationTabId) {
-  // 1) Capture from the annotation page first (handles blob: and already-decoded imgs)
+  await ensureImageCorsUnlock();
+
+  // 1) Capture from the annotation page (page-fetch after CORS unlock)
   if (annotationTabId) {
     try {
       const exported = await sendToTab(annotationTabId, "ANNOTATION_EXPORT_IMAGES", undefined, {
         retries: 2,
-        timeoutMs: 60000,
+        timeoutMs: 90000,
         injectTimeoutMs: 4000,
       });
       if (exported?.ok && Array.isArray(exported.images)) {
@@ -1049,6 +1104,7 @@ async function refreshExpireTimer() {
 
 loadPersisted()
   .then(() => ensureOffscreen())
+  .then(() => ensureImageCorsUnlock())
   .then(() => emit())
   .catch(() => emit());
 

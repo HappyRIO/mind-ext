@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Mindrift Annotation Assistant",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "Automates annotation image-choice workflow via ChatGPT tab (side panel control).",
   "action": {
     "default_title": "Mindrift Annotation Assistant",
@@ -31,11 +31,16 @@
     "notifications",
     "alarms",
     "offscreen",
-    "sidePanel"
+    "sidePanel",
+    "cookies",
+    "declarativeNetRequest",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "https://chatgpt.com/*",
     "https://chat.openai.com/*",
+    "https://secure-images-proxy.pulsar-eec.workers.dev/*",
+    "https://*.pulsar-eec.workers.dev/*",
     "http://*/*",
     "https://*/*"
   ],

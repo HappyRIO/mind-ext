@@ -70,6 +70,51 @@
     };
   }
 
+  async function blobToParts(blob) {
+    const buf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return {
+      base64: btoa(binary),
+      mime: (blob.type || "image/png").split(";")[0] || "image/png",
+    };
+  }
+
+  async function fetchSrcAsParts(src) {
+    // Relies on extension DNR unlocking CORS for the image proxy.
+    // cache:'no-store' forces a real network response (same signed URL, no query mutation).
+    const res = await fetch(src, {
+      method: "GET",
+      mode: "cors",
+      credentials: "omit",
+      cache: "no-store",
+    });
+    if (!res.ok) throw new Error(`page fetch HTTP ${res.status}`);
+    const blob = await res.blob();
+    if (!blob.size) throw new Error("page fetch empty body");
+    return blobToParts(blob);
+  }
+
+  async function crossOriginCanvasParts(src) {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.decoding = "async";
+    img.src = src;
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    canvas.getContext("2d").drawImage(img, 0, 0);
+    const dataUrl = canvas.toDataURL("image/png");
+    const parts = dataUrlToParts(dataUrl);
+    if (!parts) throw new Error("cross-origin canvas encode failed");
+    return parts;
+  }
+
   async function captureImgElement(img) {
     const src = img?.currentSrc || img?.src || "";
     if (!src) return { ok: false, reason: "empty src" };
@@ -80,39 +125,57 @@
       return { ok: true, ...parts, src: src.slice(0, 64), method: "data-url" };
     }
 
-    // Prefer bitmap/canvas from the already-loaded element.
-    // Critical for blob: URLs (not fetchable from the extension worker).
+    // 1) Page fetch after CORS unlock (best for pulsar proxy)
+    if (/^https?:/i.test(src)) {
+      try {
+        const parts = await fetchSrcAsParts(src);
+        return { ok: true, ...parts, src, method: "page-fetch" };
+      } catch (err) {
+        // continue
+        var pageFetchErr = String(err?.message || err);
+      }
+
+      try {
+        const parts = await crossOriginCanvasParts(src);
+        return { ok: true, ...parts, src, method: "cors-image" };
+      } catch (err) {
+        var corsErr = String(err?.message || err);
+      }
+    }
+
+    // 2) Same-document bitmap/canvas (works for blob: / same-origin)
     try {
       const bitmap = await createImageBitmap(img);
       const canvas = document.createElement("canvas");
       canvas.width = bitmap.width;
       canvas.height = bitmap.height;
-      const ctx = canvas.getContext("2d");
-      ctx.drawImage(bitmap, 0, 0);
+      canvas.getContext("2d").drawImage(bitmap, 0, 0);
       bitmap.close?.();
-      const dataUrl = canvas.toDataURL("image/png");
-      const parts = dataUrlToParts(dataUrl);
-      if (!parts) return { ok: false, reason: "canvas encode failed", src };
+      const parts = dataUrlToParts(canvas.toDataURL("image/png"));
+      if (!parts) throw new Error("bitmap encode failed");
       return { ok: true, ...parts, src, method: "bitmap" };
     } catch (err) {
-      // fall through — may be tainted canvas / unsupported
       try {
         const canvas = document.createElement("canvas");
         canvas.width = img.naturalWidth || img.width;
         canvas.height = img.naturalHeight || img.height;
         if (canvas.width < 2 || canvas.height < 2) {
-          return { ok: false, reason: "image has no dimensions", src };
+          throw new Error("image has no dimensions");
         }
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(img, 0, 0);
-        const dataUrl = canvas.toDataURL("image/png");
-        const parts = dataUrlToParts(dataUrl);
-        if (!parts) return { ok: false, reason: "canvas encode failed", src };
+        canvas.getContext("2d").drawImage(img, 0, 0);
+        const parts = dataUrlToParts(canvas.toDataURL("image/png"));
+        if (!parts) throw new Error("canvas encode failed");
         return { ok: true, ...parts, src, method: "canvas" };
       } catch (err2) {
         return {
           ok: false,
-          reason: String(err2?.message || err?.message || err2),
+          reason: [
+            pageFetchErr && `page-fetch: ${pageFetchErr}`,
+            corsErr && `cors-image: ${corsErr}`,
+            `canvas: ${err2?.message || err?.message || err2}`,
+          ]
+            .filter(Boolean)
+            .join(" | "),
           src,
           needsRemoteFetch: /^https?:/i.test(src),
         };
