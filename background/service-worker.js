@@ -172,6 +172,7 @@ async function injectContentScript(tabId, files, injectTimeoutMs) {
     chrome.scripting.executeScript({
       target: { tabId, allFrames: false },
       files,
+      injectImmediately: true,
     }),
     injectTimeoutMs,
     `script inject timeout (${files[0]})`
@@ -714,19 +715,17 @@ async function ensureTabs() {
   state.chatgptTabId = chatgpt.id;
   log(`ChatGPT tab id=${chatgpt.id}`);
 
-  setPhase("starting", "Verifying ChatGPT composer (bounded)…");
-  try {
-    const ping = await ensureChatgptReady(chatgpt.id);
-    if (!ping?.hasComposer) {
-      log("Composer not confirmed yet — continuing; paste step will re-check", "warn");
-    } else {
-      log("ChatGPT composer verified");
-    }
-  } catch (err) {
-    log(
-      `ChatGPT verify skipped after timeout (${err?.message || err}). Will retry at paste.`,
-      "warn"
+  setPhase("starting", "Verifying ChatGPT composer…");
+  const ping = await ensureChatgptReady(chatgpt.id);
+  if (!ping?.hasComposer) {
+    throw new Error(
+      "ChatGPT composer not found. Open a normal chat on chatgpt.com (composer visible), refresh that tab once after reloading the extension, then Start again."
     );
+  }
+  if (ping?.busy) {
+    log(`ChatGPT is busy (${ping.busyReason || "generating"}) — will wait for idle before paste`, "warn");
+  } else {
+    log("ChatGPT composer verified");
   }
 }
 
@@ -860,15 +859,34 @@ async function runOneTask() {
   // Step 1: paste into ChatGPT
   assertRunning();
   setPhase("paste", "Connecting to ChatGPT…");
+  let ready;
   try {
-    const ready = await ensureChatgptReady(gptId);
+    ready = await ensureChatgptReady(gptId);
     log(
-      `ChatGPT ready (composer=${Boolean(ready?.hasComposer)} url=${(ready?.url || "").slice(0, 60)})`
+      `ChatGPT ready (composer=${Boolean(ready?.hasComposer)} busy=${Boolean(ready?.busy)} url=${(ready?.url || "").slice(0, 60)})`
     );
   } catch (err) {
     throw new Error(
-      `Cannot reach ChatGPT tab: ${err?.message || err}. Keep a chatgpt.com chat open and try Start again.`
+      `Cannot reach ChatGPT tab: ${err?.message || err}. Keep a chatgpt.com chat open, refresh it once after extension reload, then Start again.`
     );
+  }
+
+  if (ready?.busy) {
+    setPhase("paste", "Waiting for ChatGPT to finish current reply…");
+    log("ChatGPT still generating — waiting for idle before paste (will not send into a busy chat)");
+    const idle = await sendToTab(
+      gptId,
+      "CHATGPT_WAIT_IDLE",
+      { timeoutMs: 180000 },
+      { retries: 1, timeoutMs: 190000, injectTimeoutMs: 12000 }
+    );
+    if (!idle?.ok) {
+      throw new Error(
+        idle?.reason ||
+          "ChatGPT stayed busy. Stop/wait for the current reply, then Start again."
+      );
+    }
+    log(`ChatGPT idle after ${Math.round((idle.waitedMs || 0) / 1000)}s`);
   }
 
   assertRunning();
@@ -892,11 +910,19 @@ async function runOneTask() {
   if (!paste?.ok) {
     throw new Error(
       paste?.reason ||
-        `paste failed (attachments=${paste?.attachmentCount ?? "?"})`
+        `paste failed (attachments=${paste?.attachmentCount ?? "?"}/${images.length})`
     );
   }
+  if ((paste.attachmentCount ?? 0) < images.length) {
+    throw new Error(
+      `paste incomplete: only ${paste.attachmentCount}/${images.length} images in composer — not sending`
+    );
+  }
+  if ((paste.textLength ?? 0) < 10) {
+    throw new Error("paste incomplete: prompt text missing in composer — not sending");
+  }
   log(
-    `Pasted into ChatGPT composer (attachments=${paste.attachmentCount ?? "?"})`
+    `Pasted into ChatGPT composer (attachments=${paste.attachmentCount}/${images.length}, text=${paste.textLength} chars)`
   );
 
   if (state.mode === MODES.STEP) {

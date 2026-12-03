@@ -150,8 +150,14 @@
       if (attachmentCount() > before) return { ok: true, method: "file-input" };
       await sleep(300);
     }
-    // Some builds accept the file without increasing countable nodes immediately
-    return { ok: true, method: "file-input-unconfirmed" };
+    // Do NOT claim success without a visible attachment — that caused ChatGPT
+    // to "run" later with missing images/prompt from the annotation page.
+    return {
+      ok: false,
+      reason: "file-input did not show a new attachment",
+      before,
+      after: attachmentCount(),
+    };
   }
 
   async function pasteImageToComposer(file) {
@@ -306,7 +312,54 @@
     return { ok: true };
   }
 
+  function composerSnapshot() {
+    const composer = findComposer();
+    const text = composer
+      ? (composer.innerText || composer.textContent || "").trim()
+      : "";
+    return {
+      hasComposer: Boolean(composer),
+      text,
+      textLength: text.length,
+      attachmentCount: attachmentCount(),
+      busy: isChatgptBusy(),
+    };
+  }
+
+  async function waitUntilIdle(timeoutMs = 120000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const activity = isChatgptBusy();
+      if (!activity.busy) {
+        return { ok: true, waitedMs: Date.now() - start };
+      }
+      await sleep(700);
+    }
+    const activity = isChatgptBusy();
+    return {
+      ok: false,
+      reason: `ChatGPT still busy (${activity.reason || "unknown"})`,
+      waitedMs: Date.now() - start,
+    };
+  }
+
   async function sendMessage() {
+    const snap = composerSnapshot();
+    if (snap.busy?.busy) {
+      return {
+        ok: false,
+        reason: `refusing send while ChatGPT is ${snap.busy.reason || "busy"}`,
+        ...snap,
+      };
+    }
+    if (!snap.textLength && snap.attachmentCount < 1) {
+      return {
+        ok: false,
+        reason: "refusing send — composer has no prompt/images (paste did not land)",
+        ...snap,
+      };
+    }
+
     await sleep(500);
     let btn = findSendButton();
     const start = Date.now();
@@ -315,17 +368,11 @@
       btn = findSendButton();
     }
     if (!btn) {
-      const composer = await focusComposer();
-      composer.dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: "Enter",
-          code: "Enter",
-          keyCode: 13,
-          which: 13,
-          bubbles: true,
-        })
-      );
-      return { ok: true, method: "enter" };
+      return {
+        ok: false,
+        reason: "send button not found — not sending Enter fallback on empty/partial paste",
+        ...composerSnapshot(),
+      };
     }
     btn.click();
     return { ok: true, method: "button", label: btn.getAttribute("aria-label") || "" };
@@ -459,10 +506,20 @@
       };
     }
 
+    const busy = isChatgptBusy();
+    if (busy.busy) {
+      return {
+        ok: false,
+        reason: `ChatGPT is still ${busy.reason || "busy"} — wait for it to finish before paste`,
+        busy,
+      };
+    }
+
     await clearComposer();
     const attached = [];
+    const expected = (images || []).length;
 
-    for (let i = 0; i < (images || []).length; i++) {
+    for (let i = 0; i < expected; i++) {
       const img = images[i];
       const result = await pasteImage(
         img.base64,
@@ -476,9 +533,21 @@
           reason: result.reason || `failed attaching image ${i + 1}`,
           attached,
           attachmentCount: attachmentCount(),
+          expected,
         };
       }
       await sleep(pasteGapMs);
+    }
+
+    const countAfterImages = attachmentCount();
+    if (expected > 0 && countAfterImages < expected) {
+      return {
+        ok: false,
+        reason: `only ${countAfterImages}/${expected} images visible in composer`,
+        attached,
+        attachmentCount: countAfterImages,
+        expected,
+      };
     }
 
     if (prompt) {
@@ -486,14 +555,27 @@
       if (!textResult.ok) {
         return { ok: false, reason: "failed to insert prompt text", attached };
       }
+      const snap = composerSnapshot();
+      if (snap.textLength < Math.min(20, prompt.trim().length)) {
+        return {
+          ok: false,
+          reason: "prompt text not visible in composer after insert",
+          attached,
+          attachmentCount: snap.attachmentCount,
+          textLength: snap.textLength,
+        };
+      }
     }
 
+    const finalSnap = composerSnapshot();
     return {
       ok: true,
       messageCount: getAssistantMessages().length,
-      attachmentCount: attachmentCount(),
+      attachmentCount: finalSnap.attachmentCount,
+      textLength: finalSnap.textLength,
       attached,
       hasComposer: true,
+      expected,
     };
   }
 
@@ -512,7 +594,8 @@
 
     const run = async () => {
       switch (type) {
-        case "CHATGPT_PING":
+        case "CHATGPT_PING": {
+          const busy = isChatgptBusy();
           return {
             ok: true,
             hasComposer: Boolean(findComposer()),
@@ -521,7 +604,12 @@
             attachmentCount: attachmentCount(),
             url: location.href,
             messageCount: getAssistantMessages().length,
+            busy: Boolean(busy.busy),
+            busyReason: busy.reason,
           };
+        }
+        case "CHATGPT_WAIT_IDLE":
+          return waitUntilIdle(payload?.timeoutMs ?? 120000);
         case "CHATGPT_PASTE_ONLY":
           return pasteOnly(payload || {});
         case "CHATGPT_SEND":
