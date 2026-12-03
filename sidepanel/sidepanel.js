@@ -58,10 +58,11 @@ function renderPageStatus(pageStatus) {
   els.pageState.textContent = pageStatus.isAnnotationPage ? "annotation ready" : "not annotation";
   els.pageState.className = pageStatus.isAnnotationPage ? "badge-ok" : "badge-bad";
 
-  els.expiredState.textContent =
-    pageStatus.expired || pageStatus.modalVisible ? "YES — will click OK on Start" : "no";
-  els.expiredState.className =
-    pageStatus.expired || pageStatus.modalVisible ? "badge-warn" : "badge-ok";
+  const live = /expires in/i.test(pageStatus.timerText || "");
+  const expired =
+    !live && (pageStatus.expired || pageStatus.modalVisible || /time is up/i.test(pageStatus.timerText || ""));
+  els.expiredState.textContent = expired ? "YES — will click OK on Start" : "no";
+  els.expiredState.className = expired ? "badge-warn" : "badge-ok";
 
   els.timerState.textContent = pageStatus.timerText || "—";
 

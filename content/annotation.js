@@ -385,40 +385,17 @@
 
   function isExpirationModalVisible() {
     const modal = document.querySelector(SELECTORS.expirationModal);
-    const okBtn = document.querySelector(SELECTORS.expirationOk);
+    if (!modal) return false;
 
-    // Only treat as visible when the Bootstrap modal is actually shown.
-    // The Task Expired markup stays in the DOM even when hidden — do NOT
-    // match on title text alone or we false-trigger forever.
-    if (modal) {
-      if (modal.classList.contains("show")) return true;
-      if (modal.getAttribute("aria-hidden") === "false") return true;
-      const style = getComputedStyle(modal);
-      if (
-        style.display !== "none" &&
-        style.visibility !== "hidden" &&
-        Number(style.opacity || "1") > 0.01
-      ) {
-        // Confirm dialog is in the viewport / interactable
-        const rect = modal.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) return true;
-      }
-    }
+    // Strict: only Bootstrap's `.show` means the modal is open.
+    // The Task Expired markup (including OK button) stays in the DOM when hidden.
+    // Checking button geometry / aria-hidden caused false positives and stuck Start
+    // in prepare_reload while a live task was already on screen.
+    if (!modal.classList.contains("show")) return false;
 
-    if (okBtn) {
-      const style = getComputedStyle(okBtn);
-      const rect = okBtn.getBoundingClientRect();
-      if (
-        style.display !== "none" &&
-        style.visibility !== "hidden" &&
-        rect.width > 0 &&
-        rect.height > 0
-      ) {
-        return true;
-      }
-    }
-
-    return false;
+    const style = getComputedStyle(modal);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    return true;
   }
 
   function dismissExpirationModal() {
@@ -448,17 +425,22 @@
     const minutes = min ? Number(min[1]) : 0;
     const seconds = sec ? Number(sec[1]) : 0;
     const modalVisible = isExpirationModalVisible();
-    const timeIsUp = /time is up/i.test(text);
+    const liveCountdown = /expires in/i.test(text);
+    const timeIsUp = /time is up/i.test(text) && !liveCountdown;
+    // If countdown is live, task is NOT expired — ignore sticky modal markup.
+    const expired = liveCountdown
+      ? false
+      : modalVisible ||
+        timeIsUp ||
+        /task expired/i.test(text) ||
+        remainingIsZero(minutes, seconds, text);
     return {
       text,
       remainingMs: timeIsUp ? 0 : (minutes * 60 + seconds) * 1000,
-      expired:
-        modalVisible ||
-        timeIsUp ||
-        /expired/i.test(text) ||
-        remainingIsZero(minutes, seconds, text),
-      modalVisible,
+      expired,
+      modalVisible: liveCountdown ? false : modalVisible,
       timeIsUp,
+      liveCountdown,
     };
   }
 
@@ -605,8 +587,17 @@
         case "ANNOTATION_TIMER":
           return { ok: true, ...getTimerInfo() };
         case "ANNOTATION_DISMISS_EXPIRE": {
-          const visible = isExpirationModalVisible();
           const timer = getTimerInfo();
+          // Never dismiss while the site still shows a live countdown
+          if (timer.liveCountdown || /expires in/i.test(timer.text || "")) {
+            return {
+              ok: true,
+              dismissed: false,
+              reason: "task is live",
+              timerText: timer.text,
+            };
+          }
+          const visible = isExpirationModalVisible();
           // Also click OK when timer says Time is up even if modal detection is flaky
           if (!visible && !timer.timeIsUp && !timer.expired) {
             return { ok: true, dismissed: false, reason: "not expired" };

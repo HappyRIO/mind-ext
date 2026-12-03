@@ -194,11 +194,11 @@ async function pingTab(tabId, type, timeoutMs = 2000) {
 
 function isLiveTaskTimer(timer = {}) {
   const text = timer.text || "";
+  // Strongest live signal from the site
+  if (/expires in/i.test(text)) return true;
+  if (timer.liveCountdown) return true;
   if (timer.modalVisible || timer.timeIsUp || timer.expired) return false;
   if (/time is up/i.test(text)) return false;
-  // Live tasks usually show "expires in …"
-  if (/expires in/i.test(text) && timer.remainingMs > 0) return true;
-  // Or any non-empty timer that isn't expired
   return Boolean(text) && !/expired|time is up/i.test(text);
 }
 
@@ -220,29 +220,30 @@ async function waitForNextAnnotationTask(tabId, previousFingerprint, timeoutMs) 
         timeoutMs: 2500,
         injectTimeoutMs: 2500,
       });
-      const fpRes = await sendToTab(tabId, "ANNOTATION_FINGERPRINT", undefined, {
+      const page = await sendToTab(tabId, "ANNOTATION_PAGE_STATUS", undefined, {
         retries: 1,
         timeoutMs: 2500,
         injectTimeoutMs: 2500,
       });
-
-      const fp = fpRes?.fingerprint || "";
+      const fp = page?.fingerprint || "";
       const fpChanged = Boolean(fp && fp !== previousFingerprint);
-      const live = isLiveTaskTimer(timer);
+      const liveTimer = isLiveTaskTimer(timer) || isLiveTaskTimer({ text: page?.timerText });
+      const contentLive = Boolean(page?.promptPreview) && Boolean(page?.imagesPresent);
 
       if (Date.now() - lastLogAt > 8000) {
         lastLogAt = Date.now();
         log(
-          `Wait-next: timer="${timer?.text || ""}" modal=${Boolean(timer?.modalVisible)} fpChanged=${fpChanged}`
+          `Wait-next: timer="${timer?.text || page?.timerText || ""}" modal=${Boolean(timer?.modalVisible)} live=${liveTimer} content=${contentLive} fpChanged=${fpChanged}`
         );
         setPhase(
           state.phase === "skip_expire" ? "skip_expire" : "prepare_reload",
-          `Waiting for new task after OK… ${timer?.text || ""}`
+          `Waiting for new task after OK… ${timer?.text || page?.timerText || ""}`
         );
       }
 
-      // Success: expire UI gone and task looks live / changed — never force-reload
-      if (!timer?.modalVisible && !timer?.timeIsUp && (fpChanged || live)) {
+      // Success as soon as the site shows a live countdown / ready content
+      if (liveTimer || (contentLive && !timer?.timeIsUp && !/time is up/i.test(timer?.text || ""))) {
+        log(`New/live task detected (timer="${timer?.text || page?.timerText || ""}")`);
         return {
           ok: true,
           fingerprint: fp || previousFingerprint,
@@ -251,10 +252,19 @@ async function waitForNextAnnotationTask(tabId, previousFingerprint, timeoutMs) 
         };
       }
 
+      if (fpChanged && contentLive) {
+        return {
+          ok: true,
+          fingerprint: fp,
+          waitedMs: Date.now() - start,
+          clickedOk,
+        };
+      }
+
       const stillExpired =
-        timer?.modalVisible ||
+        (timer?.modalVisible && !liveTimer) ||
         timer?.timeIsUp ||
-        /time is up/i.test(timer?.text || "");
+        (/time is up/i.test(timer?.text || "") && !liveTimer);
 
       if (stillExpired) {
         // Click OK only (no reload). Avoid hammering the button every loop.
@@ -612,7 +622,17 @@ async function ensureTabs() {
       );
       emit();
     }
-    if (status?.expired || status?.modalVisible || /time is up/i.test(status?.timerText || "")) {
+    const timerText = status?.timerText || "";
+    const alreadyLive = /expires in/i.test(timerText);
+    const reallyExpired =
+      !alreadyLive &&
+      (status?.expired ||
+        status?.modalVisible ||
+        /time is up/i.test(timerText));
+
+    if (alreadyLive) {
+      log(`Task already live ("${timerText}") — skip expire flow`);
+    } else if (reallyExpired) {
       setPhase("prepare_expire", 'Task expired / Time is up — clicking "OK"…');
       log('Expired before ChatGPT probe — clicking #expirationModalOkBtn now');
       const beforeFp = status.fingerprint || `expired-${Date.now()}`;
