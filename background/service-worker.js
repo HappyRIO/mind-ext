@@ -139,6 +139,7 @@ async function sendToTab(tabId, type, payload, options = {}) {
     retries = 8,
     retryDelayMs = 750,
     timeoutMs = 8000,
+    injectTimeoutMs = 4000,
     inject = true,
   } = options;
 
@@ -149,7 +150,12 @@ async function sendToTab(tabId, type, payload, options = {}) {
 
   const attemptOnce = async (doInject) => {
     if (doInject) {
-      await chrome.scripting.executeScript({ target: { tabId }, files });
+      // executeScript can hang forever on some ChatGPT tabs — always bound it
+      await withTimeout(
+        chrome.scripting.executeScript({ target: { tabId }, files }),
+        injectTimeoutMs,
+        `script inject timeout (${files[0]})`
+      );
     }
     return await withTimeout(
       chrome.tabs.sendMessage(tabId, { type, payload }),
@@ -176,11 +182,12 @@ async function sendToTab(tabId, type, payload, options = {}) {
 }
 
 /** Fast ping used while discovering tabs — no long retry storms. */
-async function pingTab(tabId, type, timeoutMs = 2500) {
+async function pingTab(tabId, type, timeoutMs = 2000) {
   return sendToTab(tabId, type, undefined, {
     retries: 1,
-    retryDelayMs: 200,
+    retryDelayMs: 150,
     timeoutMs,
+    injectTimeoutMs: 2500,
     inject: true,
   });
 }
@@ -291,6 +298,33 @@ async function findAnnotationTab({ quiet = false } = {}) {
   return null;
 }
 
+async function probeChatgptDom(tabId) {
+  // Direct DOM check — does not depend on content-script message channel
+  const results = await withTimeout(
+    chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const form =
+          document.querySelector("form[data-chatgpt-composer]") ||
+          document.querySelector('form[data-thread-find-composer="true"]');
+        const composer =
+          form?.querySelector(".ProseMirror[data-composer-markdown], [contenteditable='true']") ||
+          document.querySelector(".ProseMirror[data-composer-markdown]") ||
+          document.querySelector("#prompt-textarea");
+        return {
+          ok: true,
+          hasForm: Boolean(form),
+          hasComposer: Boolean(composer),
+          href: location.href,
+        };
+      },
+    }),
+    3000,
+    "chatgpt DOM probe timeout"
+  );
+  return results?.[0]?.result || { ok: false };
+}
+
 async function findChatgptTab() {
   const preferred = (await chrome.tabs.query({})).filter(
     (t) =>
@@ -313,14 +347,18 @@ async function findChatgptTab() {
   for (const tab of preferred) {
     setPhase("starting", `Probing ChatGPT tab: ${tab.url?.slice(0, 80) || tab.id}`);
     try {
-      const res = await pingTab(tab.id, "CHATGPT_PING");
-      if (res?.ok && res.hasComposer) return tab;
-      if (res?.ok) {
-        log("ChatGPT tab found but composer not ready yet — using it anyway", "warn");
-        return tab;
-      }
+      const dom = await probeChatgptDom(tab.id);
+      log(
+        `ChatGPT DOM probe: hasComposer=${Boolean(dom.hasComposer)} hasForm=${Boolean(dom.hasForm)}`
+      );
+      // Always prefer a real chatgpt.com tab once found; don't block Start
+      return tab;
     } catch (err) {
-      log(`ChatGPT probe failed for tab ${tab.id}: ${err?.message || err}`, "warn");
+      log(
+        `ChatGPT DOM probe failed for tab ${tab.id}: ${err?.message || err} — using tab anyway`,
+        "warn"
+      );
+      return tab;
     }
   }
   return preferred[0] || null;
@@ -378,6 +416,43 @@ async function ensureTabs() {
   state.annotationTabId = annotation.id;
   log(`Annotation tab id=${annotation.id}`);
 
+  // Handle Task Expired ASAP so the page can reload while we wire ChatGPT
+  try {
+    const status = await sendToTab(annotation.id, "ANNOTATION_PAGE_STATUS", undefined, {
+      retries: 1,
+      timeoutMs: 2500,
+      injectTimeoutMs: 2500,
+    });
+    state.pageStatus = status;
+    if (status?.progress?.completed != null) {
+      state.taskIndex = Math.min(
+        MAX_TASKS_PER_HIT,
+        Math.max(0, status.progress.completed)
+      );
+      emit();
+    }
+    if (status?.expired || status?.modalVisible || /time is up/i.test(status?.timerText || "")) {
+      setPhase("prepare_expire", 'Task expired / Time is up — clicking "OK"…');
+      log('Expired before ChatGPT probe — clicking #expirationModalOkBtn now');
+      const beforeFp = status.fingerprint || `expired-${Date.now()}`;
+      await sendToTab(annotation.id, "ANNOTATION_DISMISS_EXPIRE", undefined, {
+        retries: 2,
+        timeoutMs: 2500,
+        injectTimeoutMs: 2500,
+      });
+      setPhase("prepare_reload", "Waiting for new task after OK…");
+      const next = await waitForNextAnnotationTask(annotation.id, beforeFp, 120000);
+      if (!next?.ok) {
+        throw new Error(next?.reason || "New task did not appear after OK");
+      }
+      log("New task loaded after expired OK");
+      await probeAnnotationStatus();
+    }
+  } catch (err) {
+    // If dismiss path fails, continue — prepareSession will retry
+    log(`Pre-expire handling: ${err?.message || err}`, "warn");
+  }
+
   setPhase("starting", "Looking for chatgpt.com tab…");
   const chatgpt = await findChatgptTab();
   if (!chatgpt) {
@@ -388,18 +463,18 @@ async function ensureTabs() {
   state.chatgptTabId = chatgpt.id;
   log(`ChatGPT tab id=${chatgpt.id}`);
 
-  setPhase("starting", "Verifying ChatGPT composer…");
-  let ping;
+  setPhase("starting", "Verifying ChatGPT composer (bounded)…");
   try {
-    ping = await pingTab(chatgpt.id, "CHATGPT_PING", 4000);
+    const ping = await pingTab(chatgpt.id, "CHATGPT_PING", 2500);
+    if (!ping?.hasComposer) {
+      log("Composer not confirmed yet — continuing; paste step will re-check", "warn");
+    } else {
+      log("ChatGPT composer verified");
+    }
   } catch (err) {
-    throw new Error(
-      `ChatGPT tab not reachable (${err?.message || err}). Focus the chatgpt.com tab and reload it.`
-    );
-  }
-  if (!ping?.hasComposer) {
-    throw new Error(
-      "ChatGPT composer not ready. Open an existing chat, click the message box, then Start again."
+    log(
+      `ChatGPT verify skipped after timeout (${err?.message || err}). Will retry at paste.`,
+      "warn"
     );
   }
 }
