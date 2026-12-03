@@ -1,5 +1,9 @@
 (() => {
-  if (window.__mindriftAnnotationInjected) return;
+  // Re-bind on each extension build so executeScript after "Reload extension"
+  // replaces the old message handler (previously a boolean guard left stale logic).
+  const BUILD = "0.2.16";
+  if (window.__mindriftAnnotationBuild === BUILD) return;
+  window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
 
   const SELECTORS = {
@@ -387,15 +391,37 @@
     const modal = document.querySelector(SELECTORS.expirationModal);
     if (!modal) return false;
 
-    // Strict: only Bootstrap's `.show` means the modal is open.
-    // The Task Expired markup (including OK button) stays in the DOM when hidden.
-    // Checking button geometry / aria-hidden caused false positives and stuck Start
-    // in prepare_reload while a live task was already on screen.
+    // Strict: Bootstrap `.show` + actually visible dialog. Markup stays in the DOM
+    // when hidden; sticky `.show` without a real dialog must NOT count as expired.
     if (!modal.classList.contains("show")) return false;
+    if (modal.getAttribute("aria-hidden") === "true") return false;
 
     const style = getComputedStyle(modal);
     if (style.display === "none" || style.visibility === "hidden") return false;
+    if (Number(style.opacity || "1") < 0.5) return false;
+
+    const dialog = modal.querySelector(".modal-dialog") || modal;
+    const rect = dialog.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 40) return false;
+    if (rect.bottom < 0 || rect.top > window.innerHeight) return false;
     return true;
+  }
+
+  function readTimerText() {
+    const el = document.querySelector(SELECTORS.timer);
+    const primary = textOf(el);
+    if (/expires in/i.test(primary)) return primary;
+
+    // Prefer any visible live countdown on the page (header can update while
+    // #expirationTimer briefly still says "Time is up!").
+    try {
+      const bodyText = document.body?.innerText || "";
+      const match = bodyText.match(/The task expires in [^\n]+/i);
+      if (match) return match[0].trim();
+    } catch {
+      // ignore
+    }
+    return primary;
   }
 
   function dismissExpirationModal() {
@@ -418,7 +444,7 @@
   }
 
   function getTimerInfo() {
-    const text = textOf(document.querySelector(SELECTORS.timer));
+    const text = readTimerText();
     // "The task expires in 6 minutes and 43 seconds." OR "Time is up!"
     const min = text.match(/(\d+)\s*minute/i);
     const sec = text.match(/(\d+)\s*second/i);
@@ -427,19 +453,19 @@
     const modalVisible = isExpirationModalVisible();
     const liveCountdown = /expires in/i.test(text);
     const timeIsUp = /time is up/i.test(text) && !liveCountdown;
-    // If countdown is live, task is NOT expired — ignore sticky modal markup.
+    // Live countdown always wins. "Time is up!" without a visible modal is stale.
     const expired = liveCountdown
       ? false
       : modalVisible ||
-        timeIsUp ||
-        /task expired/i.test(text) ||
-        remainingIsZero(minutes, seconds, text);
+        (timeIsUp && modalVisible) ||
+        (/task expired/i.test(text) && modalVisible) ||
+        (remainingIsZero(minutes, seconds, text) && modalVisible);
     return {
       text,
       remainingMs: timeIsUp ? 0 : (minutes * 60 + seconds) * 1000,
       expired,
       modalVisible: liveCountdown ? false : modalVisible,
-      timeIsUp,
+      timeIsUp: liveCountdown ? false : timeIsUp && modalVisible,
       liveCountdown,
     };
   }
@@ -567,15 +593,28 @@
     };
   }
 
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (window.__mindriftAnnotationOnMessage) {
+    try {
+      chrome.runtime.onMessage.removeListener(window.__mindriftAnnotationOnMessage);
+    } catch {
+      // ignore
+    }
+  }
+
+  window.__mindriftAnnotationOnMessage = (message, _sender, sendResponse) => {
     const { type, payload } = message || {};
 
     const run = async () => {
       switch (type) {
         case "ANNOTATION_PING":
-          return { ok: true, isAnnotationPage: isAnnotationPage(), url: location.href };
+          return {
+            ok: true,
+            isAnnotationPage: isAnnotationPage(),
+            url: location.href,
+            build: BUILD,
+          };
         case "ANNOTATION_PAGE_STATUS":
-          return getPageStatus();
+          return { ...getPageStatus(), build: BUILD };
         case "ANNOTATION_EXTRACT":
           return extractTask();
         case "ANNOTATION_WAIT_IMAGES":
@@ -585,7 +624,7 @@
         case "ANNOTATION_SUBMIT":
           return submitSelection();
         case "ANNOTATION_TIMER":
-          return { ok: true, ...getTimerInfo() };
+          return { ok: true, build: BUILD, ...getTimerInfo() };
         case "ANNOTATION_DISMISS_EXPIRE": {
           const timer = getTimerInfo();
           // Never dismiss while the site still shows a live countdown
@@ -598,8 +637,8 @@
             };
           }
           const visible = isExpirationModalVisible();
-          // Also click OK when timer says Time is up even if modal detection is flaky
-          if (!visible && !timer.timeIsUp && !timer.expired) {
+          // Only click OK when the modal is actually visible
+          if (!visible) {
             return { ok: true, dismissed: false, reason: "not expired" };
           }
           return {
@@ -626,5 +665,7 @@
       sendResponse({ ok: false, reason: String(err?.message || err) })
     );
     return true;
-  });
+  };
+
+  chrome.runtime.onMessage.addListener(window.__mindriftAnnotationOnMessage);
 })();

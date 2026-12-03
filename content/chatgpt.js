@@ -1,5 +1,7 @@
 (() => {
-  if (window.__mindriftChatgptInjected) return;
+  const BUILD = "0.2.16";
+  if (window.__mindriftChatgptBuild === BUILD) return;
+  window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
   function sleep(ms) {
@@ -378,42 +380,44 @@
     return { ok: true, method: "button", label: btn.getAttribute("aria-label") || "" };
   }
 
-  function isChatgptBusy() {
-    if (
-      document.querySelector('[data-testid="stop-button"]') ||
-      document.querySelector('button[aria-label*="Stop generating" i]') ||
-      document.querySelector('button[aria-label*="Stop" i]:not([disabled])')
-    ) {
-      return { busy: true, reason: "streaming" };
-    }
-
-    const thinkingSelectors = [
-      '[data-testid*="thinking" i]',
-      '[data-testid*="reasoning" i]',
-      '[class*="thinking" i]',
-      '[class*="reasoning" i]',
-      'button[aria-label*="Thinking" i]',
-      'div[aria-label*="Thinking" i]',
-    ];
-    for (const sel of thinkingSelectors) {
-      try {
-        if (document.querySelector(sel)) return { busy: true, reason: "thinking" };
-      } catch {
-        // ignore
-      }
-    }
-
-    const probeRoots = [
+  function lastAssistantTurn() {
+    const nodes = [
       ...document.querySelectorAll("[data-chatgpt-assistant-response]"),
-      ...document.querySelectorAll('[data-markdown-text-style="assistant-message"]'),
-      ...document.querySelectorAll("main"),
-    ].slice(-6);
+      ...document.querySelectorAll('[data-message-author-role="assistant"]'),
+      ...document.querySelectorAll('[data-conversation-role="assistant"]'),
+    ];
+    if (!nodes.length) return null;
+    // Pick the one that appears last in the document
+    return nodes.reduce((last, n) =>
+      last.compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING ? n : last
+    );
+  }
 
-    for (const root of probeRoots) {
-      const t = (root.innerText || root.textContent || "").slice(0, 800);
-      if (/\bThinking\b/i.test(t) || /\bReasoning\b/i.test(t)) {
-        return { busy: true, reason: "thinking" };
-      }
+  /**
+   * Busy = ChatGPT is generating right now. Only trust live UI controls, never
+   * page text or CSS class names: previous prompts/replies in the same chat
+   * often contain "Thinking"/"Reasoning", and finished replies keep
+   * reasoning-related classes, which used to make an idle chat look busy forever.
+   */
+  function isChatgptBusy() {
+    const scope = findComposerForm() || document;
+    const stopBtn =
+      scope.querySelector('[data-testid="stop-button"]') ||
+      document.querySelector('[data-testid="stop-button"]') ||
+      scope.querySelector(
+        'button[aria-label*="Stop generating" i], button[aria-label*="Stop streaming" i]'
+      );
+    if (stopBtn) return { busy: true, reason: "streaming" };
+
+    // Live thinking/streaming indicator, scoped to the latest assistant turn only.
+    const turn = lastAssistantTurn();
+    if (turn) {
+      const live =
+        turn.matches('[aria-busy="true"]') ||
+        turn.querySelector(
+          '[aria-busy="true"], .result-streaming, .streaming-animation, button[aria-label^="Thinking" i], [aria-label^="Thinking" i][role="status"]'
+        );
+      if (live) return { busy: true, reason: "thinking" };
     }
 
     return { busy: false, reason: null };
@@ -589,7 +593,15 @@
     return { ...reply, send: sendResult, beforeCount, paste: pasted };
   }
 
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (window.__mindriftChatgptOnMessage) {
+    try {
+      chrome.runtime.onMessage.removeListener(window.__mindriftChatgptOnMessage);
+    } catch {
+      // ignore
+    }
+  }
+
+  window.__mindriftChatgptOnMessage = (message, _sender, sendResponse) => {
     const { type, payload } = message || {};
 
     const run = async () => {
@@ -598,6 +610,7 @@
           const busy = isChatgptBusy();
           return {
             ok: true,
+            build: BUILD,
             hasComposer: Boolean(findComposer()),
             hasForm: Boolean(findComposerForm()),
             hasFileInput: Boolean(findImageFileInput()),
@@ -637,5 +650,7 @@
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, reason: String(err?.message || err) }));
     return true;
-  });
+  };
+
+  chrome.runtime.onMessage.addListener(window.__mindriftChatgptOnMessage);
 })();

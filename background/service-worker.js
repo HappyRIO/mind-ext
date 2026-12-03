@@ -326,9 +326,17 @@ async function waitForNextAnnotationTask(tabId, previousFingerprint, timeoutMs) 
         );
       }
 
-      // Success as soon as the site shows a live countdown / ready content
-      if (liveTimer || (contentLive && !timer?.timeIsUp && !/time is up/i.test(timer?.text || ""))) {
-        log(`New/live task detected (timer="${timer?.text || page?.timerText || ""}")`);
+      // Live countdown, or ready task UI without a visible expire modal.
+      // Sticky "Time is up!" text alone must not block when the page already
+      // shows prompt + images (common false-stuck prepare_reload case).
+      if (
+        liveTimer ||
+        (contentLive && !timer?.modalVisible) ||
+        (fpChanged && contentLive)
+      ) {
+        log(
+          `New/live task detected (timer="${timer?.text || page?.timerText || ""}" content=${contentLive} modal=${Boolean(timer?.modalVisible)})`
+        );
         return {
           ok: true,
           fingerprint: fp || previousFingerprint,
@@ -337,19 +345,8 @@ async function waitForNextAnnotationTask(tabId, previousFingerprint, timeoutMs) 
         };
       }
 
-      if (fpChanged && contentLive) {
-        return {
-          ok: true,
-          fingerprint: fp,
-          waitedMs: Date.now() - start,
-          clickedOk,
-        };
-      }
-
       const stillExpired =
-        (timer?.modalVisible && !liveTimer) ||
-        timer?.timeIsUp ||
-        (/time is up/i.test(timer?.text || "") && !liveTimer);
+        Boolean(timer?.modalVisible) && !liveTimer && !contentLive;
 
       if (stillExpired) {
         // Click OK only (no reload). Avoid hammering the button every loop.
@@ -674,15 +671,18 @@ async function ensureTabs() {
       emit();
     }
     const timerText = status?.timerText || "";
-    const alreadyLive = /expires in/i.test(timerText);
+    const contentReady =
+      Boolean(status?.promptPreview) && Boolean(status?.imagesPresent);
+    const alreadyLive =
+      /expires in/i.test(timerText) ||
+      (contentReady && !status?.modalVisible);
     const reallyExpired =
-      !alreadyLive &&
-      (status?.expired ||
-        status?.modalVisible ||
-        /time is up/i.test(timerText));
+      !alreadyLive && Boolean(status?.modalVisible);
 
     if (alreadyLive) {
-      log(`Task already live ("${timerText}") — skip expire flow`);
+      log(
+        `Task already live ("${timerText || "content ready"}") — skip expire flow`
+      );
     } else if (reallyExpired) {
       setPhase("prepare_expire", 'Task expired / Time is up — clicking "OK"…');
       log('Expired before ChatGPT probe — clicking #expirationModalOkBtn now');
