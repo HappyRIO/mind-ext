@@ -4,14 +4,14 @@ import {
   MAX_TASKS_PER_HIT,
   IMAGE_LOAD_MIN_MS,
   IMAGE_LOAD_MAX_MS,
-  IMAGE_LOAD_POLL_MIN_MS,
-  IMAGE_LOAD_POLL_MAX_MS,
+  IMAGE_LOAD_POLL_MS,
   PASTE_GAP_MS,
   CHAT_REPLY_TIMEOUT_MS,
   CHAT_REPLY_HARD_TIMEOUT_MS,
+  EXPIRE_POLL_MS,
   MSG,
 } from "../shared/constants.js";
-import { parseEvaluationReply, isExtraLow } from "../shared/parse.js";
+import { parseEvaluationReply, isExtraLow, isTie } from "../shared/parse.js";
 
 const state = {
   mode: DEFAULT_MODE,
@@ -126,25 +126,63 @@ function resolveConfirm(action) {
   for (const w of waiters) w.resolve(action);
 }
 
-async function sendToTab(tabId, type, payload) {
+function withTimeout(promise, ms, label = "timeout") {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(label)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function sendToTab(tabId, type, payload, options = {}) {
+  const {
+    retries = 8,
+    retryDelayMs = 750,
+    timeoutMs = 8000,
+    inject = true,
+  } = options;
+
+  const files =
+    type.startsWith("CHATGPT_")
+      ? ["content/chatgpt.js"]
+      : ["content/annotation.js"];
+
+  const attemptOnce = async (doInject) => {
+    if (doInject) {
+      await chrome.scripting.executeScript({ target: { tabId }, files });
+    }
+    return await withTimeout(
+      chrome.tabs.sendMessage(tabId, { type, payload }),
+      timeoutMs,
+      `tab message timeout (${type})`
+    );
+  };
+
   try {
-    return await chrome.tabs.sendMessage(tabId, { type, payload });
+    return await attemptOnce(false);
   } catch (err) {
-    // Page may be mid-reload after Task Expired OK — retry inject briefly
-    const files =
-      type.startsWith("CHATGPT_")
-        ? ["content/chatgpt.js"]
-        : ["content/annotation.js"];
-    for (let attempt = 0; attempt < 8; attempt++) {
+    if (!inject) throw err;
+    let lastErr = err;
+    for (let attempt = 0; attempt < retries; attempt++) {
       try {
-        await chrome.scripting.executeScript({ target: { tabId }, files });
-        return await chrome.tabs.sendMessage(tabId, { type, payload });
-      } catch {
-        await sleep(750);
+        return await attemptOnce(true);
+      } catch (e) {
+        lastErr = e;
+        await sleep(retryDelayMs);
       }
     }
-    throw err;
+    throw lastErr;
   }
+}
+
+/** Fast ping used while discovering tabs — no long retry storms. */
+async function pingTab(tabId, type, timeoutMs = 2500) {
+  return sendToTab(tabId, type, undefined, {
+    retries: 1,
+    retryDelayMs: 200,
+    timeoutMs,
+    inject: true,
+  });
 }
 
 /**
@@ -199,29 +237,44 @@ function looksLikeAnnotationUrl(url = "") {
   );
 }
 
-async function findAnnotationTab() {
-  const tabs = await chrome.tabs.query({});
-  const ranked = [...tabs].sort((a, b) => {
-    const as = looksLikeAnnotationUrl(a.url) ? 0 : 1;
-    const bs = looksLikeAnnotationUrl(b.url) ? 0 : 1;
-    return as - bs;
-  });
+function isHttpTab(tab) {
+  return Boolean(tab?.id && tab?.url && /^https?:/i.test(tab.url));
+}
 
-  for (const tab of ranked) {
-    if (!tab.id || !tab.url || tab.url.startsWith("chrome://")) continue;
+async function findAnnotationTab({ quiet = false } = {}) {
+  const tabs = (await chrome.tabs.query({})).filter(isHttpTab);
+  const candidates = tabs.filter((t) => looksLikeAnnotationUrl(t.url));
+  const searchOrder = candidates.length ? candidates : tabs;
+
+  if (!quiet) {
+    setPhase(
+      "starting",
+      candidates.length
+        ? `Checking ${candidates.length} annotation candidate tab(s)…`
+        : `No azure URL match — scanning ${searchOrder.length} tab(s)…`
+    );
+    log(
+      candidates.length
+        ? `Annotation candidates: ${candidates.map((t) => t.url).join(" | ")}`
+        : "No azure/projectId tab found by URL; falling back to DOM scan"
+    );
+  }
+
+  for (const tab of searchOrder) {
+    if (!quiet) {
+      setPhase("starting", `Probing annotation tab: ${tab.url?.slice(0, 80) || tab.id}`);
+    }
     try {
-      const res = await sendToTab(tab.id, "ANNOTATION_PING");
+      const res = await pingTab(tab.id, "ANNOTATION_PING");
       if (res?.ok && res.isAnnotationPage) return tab;
-      // URL looks right but DOM ping failed — still try page status
       if (looksLikeAnnotationUrl(tab.url)) {
-        const status = await sendToTab(tab.id, "ANNOTATION_PAGE_STATUS");
-        if (status?.ok && (status.isAnnotationPage || status.modalVisible || status.expired)) {
-          return tab;
-        }
-        // Last resort: trust the known host so Start can click Expired OK
+        // Trust known host even if DOM ping is soft-failing (e.g. expired modal)
         return tab;
       }
-    } catch {
+    } catch (err) {
+      if (!quiet) {
+        log(`Annotation probe failed for tab ${tab.id}: ${err?.message || err}`, "warn");
+      }
       if (looksLikeAnnotationUrl(tab.url)) {
         try {
           await chrome.scripting.executeScript({
@@ -229,8 +282,8 @@ async function findAnnotationTab() {
             files: ["content/annotation.js"],
           });
           return tab;
-        } catch {
-          // keep searching
+        } catch (injectErr) {
+          if (!quiet) log(`Inject failed: ${injectErr?.message || injectErr}`, "warn");
         }
       }
     }
@@ -239,19 +292,35 @@ async function findAnnotationTab() {
 }
 
 async function findChatgptTab() {
-  const tabs = await chrome.tabs.query({});
-  const preferred = tabs.filter(
+  const preferred = (await chrome.tabs.query({})).filter(
     (t) =>
-      t.id &&
-      t.url &&
+      isHttpTab(t) &&
       (t.url.includes("chatgpt.com") || t.url.includes("chat.openai.com"))
   );
+
+  setPhase(
+    "starting",
+    preferred.length
+      ? `Checking ${preferred.length} ChatGPT tab(s)…`
+      : "No chatgpt.com tab found"
+  );
+  log(
+    preferred.length
+      ? `ChatGPT candidates: ${preferred.map((t) => t.url).join(" | ")}`
+      : "No chatgpt.com / chat.openai.com tab open"
+  );
+
   for (const tab of preferred) {
+    setPhase("starting", `Probing ChatGPT tab: ${tab.url?.slice(0, 80) || tab.id}`);
     try {
-      const res = await sendToTab(tab.id, "CHATGPT_PING");
+      const res = await pingTab(tab.id, "CHATGPT_PING");
       if (res?.ok && res.hasComposer) return tab;
-    } catch {
-      // ignore
+      if (res?.ok) {
+        log("ChatGPT tab found but composer not ready yet — using it anyway", "warn");
+        return tab;
+      }
+    } catch (err) {
+      log(`ChatGPT probe failed for tab ${tab.id}: ${err?.message || err}`, "warn");
     }
   }
   return preferred[0] || null;
@@ -299,21 +368,39 @@ async function notify(title, message) {
 }
 
 async function ensureTabs() {
+  setPhase("starting", "Looking for annotation page…");
   const annotation = await findAnnotationTab();
   if (!annotation) {
-    throw new Error("Annotation page not found. Open the task page first.");
+    throw new Error(
+      "Annotation page not found. Open the azurewebsites task tab first, then Start again."
+    );
   }
   state.annotationTabId = annotation.id;
+  log(`Annotation tab id=${annotation.id}`);
 
+  setPhase("starting", "Looking for chatgpt.com tab…");
   const chatgpt = await findChatgptTab();
   if (!chatgpt) {
-    throw new Error("chatgpt.com tab not found. Open ChatGPT in a tab first.");
+    throw new Error(
+      "chatgpt.com tab not found. Open an existing ChatGPT chat tab, then Start again."
+    );
   }
   state.chatgptTabId = chatgpt.id;
+  log(`ChatGPT tab id=${chatgpt.id}`);
 
-  const ping = await sendToTab(chatgpt.id, "CHATGPT_PING");
+  setPhase("starting", "Verifying ChatGPT composer…");
+  let ping;
+  try {
+    ping = await pingTab(chatgpt.id, "CHATGPT_PING", 4000);
+  } catch (err) {
+    throw new Error(
+      `ChatGPT tab not reachable (${err?.message || err}). Focus the chatgpt.com tab and reload it.`
+    );
+  }
   if (!ping?.hasComposer) {
-    throw new Error("ChatGPT composer not ready. Open an existing chat and click the input.");
+    throw new Error(
+      "ChatGPT composer not ready. Open an existing chat, click the message box, then Start again."
+    );
   }
 }
 
@@ -413,14 +500,13 @@ async function runOneTask() {
 
   setPhase(
     "wait_images",
-    `Task ${state.taskIndex + 1}: waiting 30s, then polling until images fully load…`
+    `Task ${state.taskIndex + 1}: checking image/prompt load every ${IMAGE_LOAD_POLL_MS / 1000}s…`
   );
-  log("Waiting 30s for slow image load, then polling every 1–10s…");
+  log(`Polling page/image load every ${IMAGE_LOAD_POLL_MS / 1000}s…`);
   const load = await sendToTab(annId, "ANNOTATION_WAIT_IMAGES", {
     minMs: IMAGE_LOAD_MIN_MS,
     maxMs: IMAGE_LOAD_MAX_MS,
-    pollMinMs: IMAGE_LOAD_POLL_MIN_MS,
-    pollMaxMs: IMAGE_LOAD_POLL_MAX_MS,
+    pollMs: IMAGE_LOAD_POLL_MS,
   });
   if (!load?.ok) {
     throw new Error(
@@ -517,25 +603,38 @@ async function runOneTask() {
     throw new Error("Stopped after unreadable ChatGPT reply");
   }
 
-  log(`Parsed → Image ${parsed.choice}, Confidence: ${parsed.confidence}`);
+  const confLabel = parsed.confidenceNote
+    ? `${parsed.confidence} (${parsed.confidenceNote})`
+    : parsed.confidence;
+  log(
+    parsed.tie
+      ? `Parsed → Tie (neither better), Confidence: ${confLabel}`
+      : `Parsed → Image ${parsed.choice}, Confidence: ${confLabel}`
+  );
 
   if (state.mode === MODES.STEP) {
-    setPhase("confirm_answer", `Confirm: Image ${parsed.choice} / ${parsed.confidence}`);
+    setPhase(
+      "confirm_answer",
+      parsed.tie
+        ? `Confirm Tie / ${confLabel} (will skip & wait expire)`
+        : `Confirm: Image ${parsed.choice} / ${confLabel}`
+    );
     const action = await waitForConfirm("answer", parsed);
     if (action === "retry") return runOneTask();
     if (action === "stop") throw new Error("Stopped by user");
   }
 
-  if (isExtraLow(parsed.confidence)) {
-    log("Confidence Extra Low → skip selection, wait for task expiry", "warn");
-    setPhase("skip_expire", "Extra Low: waiting for task to expire / next pair…");
+  if (isTie(parsed) || isExtraLow(parsed.confidence)) {
+    const why = isTie(parsed) ? "Winner is Tie" : "Confidence Extra Low";
+    log(`${why} → skip selection, wait for task expiry`, "warn");
+    setPhase("skip_expire", `${why}: waiting for task to expire / next pair…`);
     const wait = await waitForNextAnnotationTask(
       annId,
       extract.fingerprint,
       16 * 60 * 1000
     );
     if (!wait?.ok) throw new Error(wait?.reason || "expire wait failed");
-    log("New task appeared after Extra Low skip");
+    log(`New task appeared after skip (${why})`);
     return { skipped: true };
   }
 
@@ -688,8 +787,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         resolveConfirm("retry");
         return { ok: true };
       }
-      case "OFFSCREEN_PING":
+      case "OFFSCREEN_PING": {
+        // Regular expire-timer refresh from the annotation site
+        refreshExpireTimer().catch(() => {});
         return { ok: true, running: state.running, phase: state.phase };
+      }
       default:
         return { ok: false };
     }
@@ -700,4 +802,60 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-loadPersisted().then(() => emit());
+async function refreshExpireTimer() {
+  let tabId = state.annotationTabId;
+  if (!tabId) {
+    const tab = await findAnnotationTab({ quiet: true }).catch(() => null);
+    if (!tab?.id) return null;
+    tabId = tab.id;
+    state.annotationTabId = tabId;
+  }
+
+  try {
+    const timer = await sendToTab(tabId, "ANNOTATION_TIMER", undefined, {
+      retries: 1,
+      timeoutMs: 2500,
+      inject: true,
+    });
+    if (!timer?.ok && timer?.reason) return null;
+
+    const prev = state.pageStatus || {};
+    state.pageStatus = {
+      ...prev,
+      ok: true,
+      timerText: timer.text || prev.timerText || "",
+      remainingMs: timer.remainingMs ?? prev.remainingMs,
+      expired: Boolean(timer.expired),
+      modalVisible: Boolean(timer.modalVisible),
+      timerUpdatedAt: Date.now(),
+    };
+
+    // Keep status line fresh while waiting/skipping
+    if (state.running && (state.phase === "wait_images" || state.phase === "skip_expire" || state.phase === "prepare_expire")) {
+      const t = state.pageStatus.timerText || "timer n/a";
+      if (state.phase === "wait_images") {
+        state.status = `Waiting for images… | ${t}`;
+      } else if (state.phase === "skip_expire" || state.phase === "prepare_expire") {
+        state.status = `Waiting for expire/next… | ${t}`;
+      }
+    }
+    emit();
+    return state.pageStatus;
+  } catch {
+    return null;
+  }
+}
+
+loadPersisted()
+  .then(() => ensureOffscreen())
+  .then(() => emit())
+  .catch(() => emit());
+
+// Also poll expire timer on an alarm as backup (Chrome alarms min ~1 min granularity for period,
+// so offscreen 5s ping is the primary path; alarm keeps SW alive).
+chrome.alarms.create("mindrift-expire-poll", { periodInMinutes: 1 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === "mindrift-expire-poll") {
+    refreshExpireTimer().catch(() => {});
+  }
+});

@@ -89,7 +89,13 @@ function render(state) {
 
   if (state.lastParse?.ok) {
     els.parse.classList.remove("hidden");
-    els.parse.textContent = `Winner: Image ${state.lastParse.choice}\nConfidence: ${state.lastParse.confidence}`;
+    const winner = state.lastParse.tie
+      ? "Winner: Tie (neither better)"
+      : `Winner: Image ${state.lastParse.choice}`;
+    const conf = state.lastParse.confidenceNote
+      ? `Confidence: ${state.lastParse.confidence} (${state.lastParse.confidenceNote})`
+      : `Confidence: ${state.lastParse.confidence}`;
+    els.parse.textContent = `${winner}\n${conf}`;
   } else if (state.lastParse && !state.lastParse.ok) {
     els.parse.classList.remove("hidden");
     els.parse.textContent = `Parse error: ${state.lastParse.reason}`;
@@ -105,11 +111,16 @@ function render(state) {
     els.confirmBar.classList.remove("hidden");
     const kind = state.pendingConfirm.kind;
     const detail = state.pendingConfirm.detail || {};
+    const conf = detail.confidenceNote
+      ? `${detail.confidence} (${detail.confidenceNote})`
+      : detail.confidence;
     const labels = {
       paste: "Paste ready in ChatGPT. Confirm to send (or Retry).",
-      answer: `Answer: Image ${detail.choice} / ${detail.confidence}. Confirm?`,
+      answer: detail.tie
+        ? `Tie / ${conf}. Confirm skip & wait expire?`
+        : `Answer: Image ${detail.choice} / ${conf}. Confirm?`,
       select: `Selected Image ${detail.choice} on site. Confirm?`,
-      submit: `Submit Image ${detail.choice} (${detail.confidence})?`,
+      submit: `Submit Image ${detail.choice} (${conf})?`,
       parse_fail: `Could not parse reply: ${detail.reason || "unknown"}`,
     };
     els.confirmText.textContent = labels[kind] || "Confirm to continue";

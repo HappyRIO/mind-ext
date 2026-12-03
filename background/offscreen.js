@@ -1,7 +1,6 @@
 /**
- * Keeps a document alive so long-running Auto/Step waits are less likely
- * to be torn down with the service worker. The real orchestration still
- * lives in the service worker; this page just pings it.
+ * Keeps a document alive and regularly asks the service worker to refresh
+ * annotation expire timer / page status.
  */
 async function ping() {
   try {
@@ -12,4 +11,4 @@ async function ping() {
 }
 
 ping();
-setInterval(ping, 20000);
+setInterval(ping, 5000);

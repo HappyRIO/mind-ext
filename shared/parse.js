@@ -1,11 +1,12 @@
 /**
  * Parse ChatGPT reply for Winner + Confidence.
- * Expected block example:
- * ---
+ *
+ * Examples:
  * Winner: Image A (6th uploaded image)
- * ...
  * Confidence: Low
- * ---
+ *
+ * Winner: Tie — neither image is better.
+ * Confidence: Extra High (verified pixel equality)
  */
 export function parseEvaluationReply(text) {
   if (!text || typeof text !== "string") {
@@ -14,35 +15,40 @@ export function parseEvaluationReply(text) {
 
   const normalized = text.replace(/\r\n/g, "\n");
 
-  const winnerMatch =
-    normalized.match(/Winner:\s*Image\s*([AB])/i) ||
-    normalized.match(/Winner:\s*([AB])\b/i) ||
-    normalized.match(/\b(?:choose|select|pick)\s*Image\s*([AB])\b/i) ||
-    normalized.match(/\bImage\s*([12])\b[^\n]{0,40}\b(?:winner|better|choose)/i);
-
   let choice = null;
-  if (winnerMatch) {
-    const raw = winnerMatch[1].toUpperCase();
-    if (raw === "1") choice = "A";
-    else if (raw === "2") choice = "B";
-    else choice = raw;
+  let tie = false;
+
+  const tieMatch =
+    normalized.match(/Winner:\s*Tie\b/i) ||
+    normalized.match(/\bneither image is better\b/i) ||
+    normalized.match(/Winner:\s*Neither\b/i);
+
+  if (tieMatch) {
+    tie = true;
+    choice = "TIE";
+  } else {
+    const winnerMatch =
+      normalized.match(/Winner:\s*Image\s*([AB])/i) ||
+      normalized.match(/Winner:\s*([AB])\b/i) ||
+      normalized.match(/\b(?:choose|select|pick)\s*Image\s*([AB])\b/i) ||
+      normalized.match(/\bImage\s*([12])\b[^\n]{0,40}\b(?:winner|better|choose)/i);
+
+    if (winnerMatch) {
+      const raw = winnerMatch[1].toUpperCase();
+      if (raw === "1") choice = "A";
+      else if (raw === "2") choice = "B";
+      else choice = raw;
+    }
   }
 
   const confidenceMatch = normalized.match(
-    /Confidence:\s*(Extra\s*High|Extra\s*Low|High|Medium|Low)/i
+    /Confidence:\s*(Extra\s*High|Extra\s*Low|High|Medium|Low)\b/i
   );
 
   let confidence = null;
+  let confidenceNote = null;
   if (confidenceMatch) {
-    confidence = confidenceMatch[1]
-      .replace(/\s+/g, " ")
-      .trim()
-      .replace(/\b\w/g, (c) => c.toUpperCase())
-      .replace(/\bExtra High\b/i, "Extra High")
-      .replace(/\bExtra Low\b/i, "Extra Low");
-
-    // Normalize casing for multi-word
-    const lower = confidence.toLowerCase();
+    const lower = confidenceMatch[1].replace(/\s+/g, " ").trim().toLowerCase();
     const map = {
       "extra high": "Extra High",
       high: "High",
@@ -50,19 +56,41 @@ export function parseEvaluationReply(text) {
       low: "Low",
       "extra low": "Extra Low",
     };
-    confidence = map[lower] || confidence;
+    confidence = map[lower] || confidenceMatch[1];
+
+    const noteMatch = normalized.match(
+      /Confidence:\s*(?:Extra\s*High|Extra\s*Low|High|Medium|Low)\s*\(([^)]+)\)/i
+    );
+    if (noteMatch) confidenceNote = noteMatch[1].trim();
   }
 
   if (!choice) {
-    return { ok: false, reason: "could not find Winner: Image A/B", raw: normalized };
+    return { ok: false, reason: "could not find Winner: Image A/B or Tie", raw: normalized };
   }
   if (!confidence) {
-    return { ok: false, reason: "could not find Confidence level", choice, raw: normalized };
+    return {
+      ok: false,
+      reason: "could not find Confidence level",
+      choice,
+      tie,
+      raw: normalized,
+    };
   }
 
-  return { ok: true, choice, confidence, raw: normalized };
+  return {
+    ok: true,
+    choice,
+    tie,
+    confidence,
+    confidenceNote,
+    raw: normalized,
+  };
 }
 
 export function isExtraLow(confidence) {
   return String(confidence || "").toLowerCase() === "extra low";
+}
+
+export function isTie(parsed) {
+  return Boolean(parsed?.tie || parsed?.choice === "TIE");
 }

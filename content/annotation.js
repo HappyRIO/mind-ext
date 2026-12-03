@@ -72,12 +72,6 @@
     return true;
   }
 
-  function nextPollDelay(pollMinMs, pollMaxMs) {
-    const lo = Math.max(200, Number(pollMinMs) || 1000);
-    const hi = Math.max(lo, Number(pollMaxMs) || 10000);
-    return lo + Math.floor(Math.random() * (hi - lo + 1));
-  }
-
   function contentReady() {
     const prompt = textOf(document.querySelector(SELECTORS.prompt));
     const a = document.querySelector(SELECTORS.img1);
@@ -95,26 +89,29 @@
       img2: imgReady(b),
       refCount: refs.length,
       refsOk: refOk,
+      timerText: textOf(document.querySelector(SELECTORS.timer)),
     };
   }
 
   /**
-   * Wait 30s first (slow generated images), then poll every 1–10s
-   * until prompt + all images are fully loaded.
+   * Poll every pollMs (default 10s) until prompt + all images are fully loaded.
+   * No fixed warmup delay.
    */
   async function waitForImagesLoaded({
-    minMs = 30000,
+    minMs = 0,
     maxMs = 10 * 60 * 1000,
-    pollMinMs = 1000,
-    pollMaxMs = 10000,
+    pollMs = 10000,
   } = {}) {
     const start = Date.now();
+    const interval = Math.max(1000, Number(pollMs) || 10000);
 
-    // Mandatory initial wait — do not extract yet
-    while (Date.now() - start < minMs) {
-      await sleep(500);
+    if (minMs > 0) {
+      while (Date.now() - start < minMs) {
+        await sleep(500);
+      }
     }
 
+    // Check immediately, then every pollMs
     while (Date.now() - start < maxMs) {
       const status = contentReady();
       if (status.ready) {
@@ -125,7 +122,7 @@
           ...status,
         };
       }
-      await sleep(nextPollDelay(pollMinMs, pollMaxMs));
+      await sleep(interval);
     }
 
     const finalStatus = contentReady();
