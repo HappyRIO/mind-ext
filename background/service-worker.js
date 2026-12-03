@@ -145,23 +145,21 @@ async function waitTabComplete(tabId, timeoutMs = 30000) {
   return chrome.tabs.get(tabId);
 }
 
-/** Wake discarded/frozen tabs so scripting.executeScript can finish. */
-async function wakeTab(tabId, { activate = true } = {}) {
+/** Keep tab eligible for scripting without stealing focus or reloading. */
+async function wakeTab(tabId) {
   let tab = await chrome.tabs.get(tabId);
+  // Only reload when Chrome already discarded the tab (page is gone from memory).
   if (tab.discarded) {
-    log(`Tab ${tabId} was discarded — reloading…`, "warn");
+    log(`Tab ${tabId} was discarded by Chrome — reloading…`, "warn");
     await chrome.tabs.reload(tabId);
     tab = await waitTabComplete(tabId, 45000);
     await sleep(1200);
     return tab;
   }
   try {
-    await chrome.tabs.update(tabId, {
-      ...(activate ? { active: true } : {}),
-      autoDiscardable: false,
-    });
+    await chrome.tabs.update(tabId, { autoDiscardable: false });
   } catch {
-    // ignore focus failures
+    // ignore
   }
   if (tab.status !== "complete") {
     tab = await waitTabComplete(tabId, 30000);
@@ -182,8 +180,9 @@ async function injectContentScript(tabId, files, injectTimeoutMs) {
 
 /**
  * Make sure ChatGPT content script can receive messages.
- * After extension reload, listeners die until reinject; chatgpt.com inject
- * can also hang on discarded/busy tabs — wake + longer timeout + one reload.
+ * Never auto-refresh a live chatgpt tab — user keeps it open.
+ * After an extension reload, Chrome drops old content-script listeners; we try
+ * reinject once, then ask for a manual refresh if that fails.
  */
 async function ensureChatgptReady(tabId) {
   const ping = async (ms, label) =>
@@ -197,32 +196,20 @@ async function ensureChatgptReady(tabId) {
     const res = await ping(2500, "chatgpt ping timeout");
     if (res?.ok) return res;
   } catch {
-    // need inject / wake
+    // need inject
   }
 
-  setPhase(state.phase || "paste", "Waking ChatGPT tab…");
-  await wakeTab(tabId, { activate: true });
+  setPhase(state.phase || "paste", "Connecting to ChatGPT…");
+  await wakeTab(tabId);
 
   try {
-    await injectContentScript(tabId, ["content/chatgpt.js"], 20000);
+    await injectContentScript(tabId, ["content/chatgpt.js"], 12000);
     return await ping(5000, "chatgpt ping after inject timeout");
   } catch (err) {
-    log(
-      `ChatGPT inject/ping failed (${err?.message || err}) — reloading chatgpt tab once…`,
-      "warn"
+    throw new Error(
+      `ChatGPT content script not reachable (${err?.message || err}). ` +
+        "After reloading this extension, manually refresh the chatgpt.com tab once, then Start again."
     );
-  }
-
-  await chrome.tabs.reload(tabId);
-  await waitTabComplete(tabId, 60000);
-  // Manifest content_scripts should attach after reload; give them a beat
-  await sleep(2000);
-
-  try {
-    return await ping(6000, "chatgpt ping after reload timeout");
-  } catch {
-    await injectContentScript(tabId, ["content/chatgpt.js"], 25000);
-    return await ping(6000, "chatgpt ping after reload+inject timeout");
   }
 }
 
@@ -240,7 +227,7 @@ async function sendToTab(tabId, type, payload, options = {}) {
 
   const attemptOnce = async (doInject) => {
     if (doInject) {
-      if (isChatgpt) await wakeTab(tabId, { activate: true });
+      if (isChatgpt) await wakeTab(tabId);
       // executeScript can hang forever on some ChatGPT tabs — always bound it
       await injectContentScript(tabId, files, injectTimeoutMs);
     }
@@ -457,33 +444,6 @@ async function findAnnotationTab({ quiet = false } = {}) {
   return null;
 }
 
-async function probeChatgptDom(tabId) {
-  // Direct DOM check — does not depend on content-script message channel
-  const results = await withTimeout(
-    chrome.scripting.executeScript({
-      target: { tabId },
-      func: () => {
-        const form =
-          document.querySelector("form[data-chatgpt-composer]") ||
-          document.querySelector('form[data-thread-find-composer="true"]');
-        const composer =
-          form?.querySelector(".ProseMirror[data-composer-markdown], [contenteditable='true']") ||
-          document.querySelector(".ProseMirror[data-composer-markdown]") ||
-          document.querySelector("#prompt-textarea");
-        return {
-          ok: true,
-          hasForm: Boolean(form),
-          hasComposer: Boolean(composer),
-          href: location.href,
-        };
-      },
-    }),
-    3000,
-    "chatgpt DOM probe timeout"
-  );
-  return results?.[0]?.result || { ok: false };
-}
-
 async function findChatgptTab() {
   const preferred = (await chrome.tabs.query({})).filter(
     (t) =>
@@ -508,24 +468,12 @@ async function findChatgptTab() {
       : "No chatgpt.com / chat.openai.com tab open"
   );
 
-  for (const tab of preferred) {
-    setPhase("starting", `Probing ChatGPT tab: ${tab.url?.slice(0, 80) || tab.id}`);
-    try {
-      const dom = await probeChatgptDom(tab.id);
-      log(
-        `ChatGPT DOM probe: hasComposer=${Boolean(dom.hasComposer)} hasForm=${Boolean(dom.hasForm)}`
-      );
-      // Always prefer a real chatgpt.com tab once found; don't block Start
-      return tab;
-    } catch (err) {
-      log(
-        `ChatGPT DOM probe failed for tab ${tab.id}: ${err?.message || err} — using tab anyway`,
-        "warn"
-      );
-      return tab;
-    }
+  const tab = preferred[0] || null;
+  if (tab) {
+    setPhase("starting", `Using ChatGPT tab: ${tab.url?.slice(0, 80) || tab.id}`);
+    log(`Using ChatGPT tab id=${tab.id}${tab.discarded ? " (discarded)" : ""}`);
   }
-  return preferred[0] || null;
+  return tab;
 }
 
 function arrayBufferToBase64(buf) {
