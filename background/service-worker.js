@@ -134,28 +134,114 @@ function withTimeout(promise, ms, label = "timeout") {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+async function waitTabComplete(tabId, timeoutMs = 30000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab?.status === "complete" && tab?.url && !tab.discarded) return tab;
+    await sleep(300);
+  }
+  return chrome.tabs.get(tabId);
+}
+
+/** Wake discarded/frozen tabs so scripting.executeScript can finish. */
+async function wakeTab(tabId, { activate = true } = {}) {
+  let tab = await chrome.tabs.get(tabId);
+  if (tab.discarded) {
+    log(`Tab ${tabId} was discarded — reloading…`, "warn");
+    await chrome.tabs.reload(tabId);
+    tab = await waitTabComplete(tabId, 45000);
+    await sleep(1200);
+    return tab;
+  }
+  try {
+    await chrome.tabs.update(tabId, {
+      ...(activate ? { active: true } : {}),
+      autoDiscardable: false,
+    });
+  } catch {
+    // ignore focus failures
+  }
+  if (tab.status !== "complete") {
+    tab = await waitTabComplete(tabId, 30000);
+  }
+  return tab;
+}
+
+async function injectContentScript(tabId, files, injectTimeoutMs) {
+  await withTimeout(
+    chrome.scripting.executeScript({
+      target: { tabId, allFrames: false },
+      files,
+    }),
+    injectTimeoutMs,
+    `script inject timeout (${files[0]})`
+  );
+}
+
+/**
+ * Make sure ChatGPT content script can receive messages.
+ * After extension reload, listeners die until reinject; chatgpt.com inject
+ * can also hang on discarded/busy tabs — wake + longer timeout + one reload.
+ */
+async function ensureChatgptReady(tabId) {
+  const ping = async (ms, label) =>
+    withTimeout(
+      chrome.tabs.sendMessage(tabId, { type: "CHATGPT_PING" }),
+      ms,
+      label
+    );
+
+  try {
+    const res = await ping(2500, "chatgpt ping timeout");
+    if (res?.ok) return res;
+  } catch {
+    // need inject / wake
+  }
+
+  setPhase(state.phase || "paste", "Waking ChatGPT tab…");
+  await wakeTab(tabId, { activate: true });
+
+  try {
+    await injectContentScript(tabId, ["content/chatgpt.js"], 20000);
+    return await ping(5000, "chatgpt ping after inject timeout");
+  } catch (err) {
+    log(
+      `ChatGPT inject/ping failed (${err?.message || err}) — reloading chatgpt tab once…`,
+      "warn"
+    );
+  }
+
+  await chrome.tabs.reload(tabId);
+  await waitTabComplete(tabId, 60000);
+  // Manifest content_scripts should attach after reload; give them a beat
+  await sleep(2000);
+
+  try {
+    return await ping(6000, "chatgpt ping after reload timeout");
+  } catch {
+    await injectContentScript(tabId, ["content/chatgpt.js"], 25000);
+    return await ping(6000, "chatgpt ping after reload+inject timeout");
+  }
+}
+
 async function sendToTab(tabId, type, payload, options = {}) {
+  const isChatgpt = type.startsWith("CHATGPT_");
   const {
-    retries = 8,
-    retryDelayMs = 750,
-    timeoutMs = 8000,
-    injectTimeoutMs = 4000,
+    retries = isChatgpt ? 4 : 8,
+    retryDelayMs = isChatgpt ? 1200 : 750,
+    timeoutMs = isChatgpt ? 20000 : 8000,
+    injectTimeoutMs = isChatgpt ? 20000 : 4000,
     inject = true,
   } = options;
 
-  const files =
-    type.startsWith("CHATGPT_")
-      ? ["content/chatgpt.js"]
-      : ["content/annotation.js"];
+  const files = isChatgpt ? ["content/chatgpt.js"] : ["content/annotation.js"];
 
   const attemptOnce = async (doInject) => {
     if (doInject) {
+      if (isChatgpt) await wakeTab(tabId, { activate: true });
       // executeScript can hang forever on some ChatGPT tabs — always bound it
-      await withTimeout(
-        chrome.scripting.executeScript({ target: { tabId }, files }),
-        injectTimeoutMs,
-        `script inject timeout (${files[0]})`
-      );
+      await injectContentScript(tabId, files, injectTimeoutMs);
     }
     return await withTimeout(
       chrome.tabs.sendMessage(tabId, { type, payload }),
@@ -168,6 +254,15 @@ async function sendToTab(tabId, type, payload, options = {}) {
     return await attemptOnce(false);
   } catch (err) {
     if (!inject) throw err;
+    if (isChatgpt) {
+      // One structured recovery instead of 8×4s inject storms
+      try {
+        await ensureChatgptReady(tabId);
+        return await attemptOnce(false);
+      } catch (readyErr) {
+        log(`ChatGPT ready failed: ${readyErr?.message || readyErr}`, "warn");
+      }
+    }
     let lastErr = err;
     for (let attempt = 0; attempt < retries; attempt++) {
       try {
@@ -183,11 +278,12 @@ async function sendToTab(tabId, type, payload, options = {}) {
 
 /** Fast ping used while discovering tabs — no long retry storms. */
 async function pingTab(tabId, type, timeoutMs = 2000) {
+  const isChatgpt = type.startsWith("CHATGPT_");
   return sendToTab(tabId, type, undefined, {
     retries: 1,
     retryDelayMs: 150,
     timeoutMs,
-    injectTimeoutMs: 2500,
+    injectTimeoutMs: isChatgpt ? 8000 : 2500,
     inject: true,
   });
 }
@@ -393,6 +489,11 @@ async function findChatgptTab() {
       isHttpTab(t) &&
       (t.url.includes("chatgpt.com") || t.url.includes("chat.openai.com"))
   );
+  // Prefer active / non-discarded tabs — discarded ones hang executeScript
+  preferred.sort((a, b) => {
+    const score = (t) => (t.active ? 4 : 0) + (t.discarded ? -8 : 0) + (t.status === "complete" ? 1 : 0);
+    return score(b) - score(a);
+  });
 
   setPhase(
     "starting",
@@ -666,7 +767,7 @@ async function ensureTabs() {
 
   setPhase("starting", "Verifying ChatGPT composer (bounded)…");
   try {
-    const ping = await pingTab(chatgpt.id, "CHATGPT_PING", 2500);
+    const ping = await ensureChatgptReady(chatgpt.id);
     if (!ping?.hasComposer) {
       log("Composer not confirmed yet — continuing; paste step will re-check", "warn");
     } else {
@@ -809,12 +910,36 @@ async function runOneTask() {
 
   // Step 1: paste into ChatGPT
   assertRunning();
+  setPhase("paste", "Connecting to ChatGPT…");
+  try {
+    const ready = await ensureChatgptReady(gptId);
+    log(
+      `ChatGPT ready (composer=${Boolean(ready?.hasComposer)} url=${(ready?.url || "").slice(0, 60)})`
+    );
+  } catch (err) {
+    throw new Error(
+      `Cannot reach ChatGPT tab: ${err?.message || err}. Keep a chatgpt.com chat open and try Start again.`
+    );
+  }
+
+  assertRunning();
   setPhase("paste", "Pasting prompt + images into ChatGPT…");
-  const paste = await sendToTab(gptId, "CHATGPT_PASTE_ONLY", {
-    prompt: extract.prompt,
-    images,
-    pasteGapMs: PASTE_GAP_MS,
-  });
+  // Multi-image paste + uploads can take minutes; don't use the short default.
+  const paste = await sendToTab(
+    gptId,
+    "CHATGPT_PASTE_ONLY",
+    {
+      prompt: extract.prompt,
+      images,
+      pasteGapMs: PASTE_GAP_MS,
+    },
+    {
+      retries: 2,
+      retryDelayMs: 1500,
+      timeoutMs: 300000,
+      injectTimeoutMs: 20000,
+    }
+  );
   if (!paste?.ok) {
     throw new Error(
       paste?.reason ||
@@ -840,16 +965,31 @@ async function runOneTask() {
 
   assertRunning();
   setPhase("send", "Sending ChatGPT message…");
-  const before = await sendToTab(gptId, "CHATGPT_MESSAGE_COUNT");
-  const sent = await sendToTab(gptId, "CHATGPT_SEND");
+  const before = await sendToTab(gptId, "CHATGPT_MESSAGE_COUNT", undefined, {
+    timeoutMs: 15000,
+    injectTimeoutMs: 20000,
+  });
+  const sent = await sendToTab(gptId, "CHATGPT_SEND", undefined, {
+    timeoutMs: 30000,
+    injectTimeoutMs: 20000,
+  });
   if (!sent?.ok) throw new Error(sent?.reason || "send failed");
 
   setPhase("wait_reply", "Waiting for ChatGPT (thinking/streaming)…");
-  const reply = await sendToTab(gptId, "CHATGPT_WAIT_REPLY", {
-    previousCount: before?.messageCount ?? 0,
-    timeoutMs: CHAT_REPLY_TIMEOUT_MS,
-    hardTimeoutMs: CHAT_REPLY_HARD_TIMEOUT_MS,
-  });
+  const reply = await sendToTab(
+    gptId,
+    "CHATGPT_WAIT_REPLY",
+    {
+      previousCount: before?.messageCount ?? 0,
+      timeoutMs: CHAT_REPLY_TIMEOUT_MS,
+      hardTimeoutMs: CHAT_REPLY_HARD_TIMEOUT_MS,
+    },
+    {
+      retries: 2,
+      timeoutMs: Math.max(CHAT_REPLY_HARD_TIMEOUT_MS + 15000, 120000),
+      injectTimeoutMs: 20000,
+    }
+  );
   if (!reply?.ok) {
     throw new Error(
       `${reply?.reason || "no reply"}` +
