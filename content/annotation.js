@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.25";
+  const BUILD = "0.2.26";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -452,34 +452,196 @@
     };
   }
 
-  function clickSbsPick(which) {
-    // Internal A/B → Image 1 / Image 2 pick buttons
-    const btn = document.querySelector(which === "A" ? SELECTORS.pick0 : SELECTORS.pick1);
-    if (!btn) return { ok: false, reason: `pick button for Image ${which === "A" ? "1" : "2"} not found` };
+  function sbsChoiceName(which) {
+    return which === "B" ? "image_2" : "image_1";
+  }
 
+  function sbsChoiceLabel(which) {
+    return which === "B" ? "Image 2" : "Image 1";
+  }
+
+  function readSbsCategory() {
+    const input =
+      document.querySelector('#category-container input[name="category"]') ||
+      document.querySelector('input[name="category"]');
+    if (!input) return null;
     try {
-      btn.focus();
-      btn.dispatchEvent(
-        new MouseEvent("click", { bubbles: true, cancelable: true, view: window })
-      );
-      btn.click();
+      const parsed = JSON.parse(input.value || "[]");
+      return Array.isArray(parsed) ? parsed : null;
     } catch {
-      btn.click();
+      return null;
     }
+  }
 
-    const pressed = btn.getAttribute("aria-pressed") === "true";
+  function ensureSbsCategory(which) {
+    const name = sbsChoiceName(which);
+    let container = document.querySelector("#category-container");
+    if (!container) {
+      container = document.createElement("div");
+      container.id = "category-container";
+      document.querySelector(SELECTORS.sbsRoot)?.appendChild(container) ||
+        document.querySelector(SELECTORS.form)?.appendChild(container);
+    }
+    let input = container.querySelector('input[name="category"]');
+    if (!input) {
+      input = document.createElement("input");
+      input.type = "hidden";
+      input.name = "category";
+      container.appendChild(input);
+    }
+    input.value = JSON.stringify([name]);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    return input.value;
+  }
+
+  function isSbsChoiceSelected(which) {
+    const btn = document.querySelector(which === "A" ? SELECTORS.pick0 : SELECTORS.pick1);
+    const other = document.querySelector(which === "A" ? SELECTORS.pick1 : SELECTORS.pick0);
+    const pressed = btn?.getAttribute("aria-pressed") === "true";
+    const otherPressed = other?.getAttribute("aria-pressed") === "true";
     const status = textOf(document.querySelector(SELECTORS.status));
+    const label = sbsChoiceLabel(which);
+    const statusOk =
+      new RegExp(`${label}|Image\\s*${which === "A" ? "1" : "2"}\\s+is\\s+better`, "i").test(
+        status
+      ) && !/not chosen/i.test(status);
+    const cat = readSbsCategory();
+    const catOk = Array.isArray(cat) && cat.length === 1 && cat[0] === sbsChoiceName(which);
+    const cellChosen = Boolean(
+      document.querySelector(
+        which === "A"
+          ? `${SELECTORS.genView} [data-view="gen0"].chosen, ${SELECTORS.genView} .cell.one.chosen`
+          : `${SELECTORS.genView} [data-view="gen1"].chosen, ${SELECTORS.genView} .cell.two.chosen`
+      )
+    );
     return {
-      ok: true,
-      choice: which,
-      taskKind: TASK_KINDS.SBS,
-      label: which === "A" ? "Image 1" : "Image 2",
-      selected: pressed || /image\s*[12]/i.test(status),
+      selected: (pressed && !otherPressed) || statusOk || catOk || cellChosen,
+      pressed,
+      otherPressed,
       status,
+      category: cat,
+      categoryValue: catOk ? JSON.stringify(cat) : null,
     };
   }
 
-  function clickPanel(which) {
+  function pointerClick(el) {
+    if (!el) return;
+    const opts = { bubbles: true, cancelable: true, view: window, buttons: 1 };
+    try {
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } catch {
+      // ignore
+    }
+    el.focus?.();
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+      try {
+        if (type.startsWith("pointer")) {
+          el.dispatchEvent(new PointerEvent(type, { ...opts, pointerId: 1, pointerType: "mouse" }));
+        } else {
+          el.dispatchEvent(new MouseEvent(type, opts));
+        }
+      } catch {
+        el.dispatchEvent(new MouseEvent(type === "click" ? "click" : "mousedown", opts));
+      }
+    }
+    try {
+      el.click();
+    } catch {
+      // ignore
+    }
+  }
+
+  function pressSbsHotkey(which) {
+    const key = which === "B" ? "2" : "1";
+    const target = document.querySelector(SELECTORS.sbsRoot) || document.body;
+    const opts = {
+      key,
+      code: `Digit${key}`,
+      keyCode: key.charCodeAt(0),
+      which: key.charCodeAt(0),
+      bubbles: true,
+      cancelable: true,
+    };
+    target.dispatchEvent(new KeyboardEvent("keydown", opts));
+    target.dispatchEvent(new KeyboardEvent("keyup", opts));
+    window.dispatchEvent(new KeyboardEvent("keydown", opts));
+    window.dispatchEvent(new KeyboardEvent("keyup", opts));
+  }
+
+  async function clickSbsPick(which) {
+    // Must select exactly one of: #pick0 "Image 1 is better" / #pick1 "Image 2 is better"
+    const btn = document.querySelector(which === "A" ? SELECTORS.pick0 : SELECTORS.pick1);
+    const other = document.querySelector(which === "A" ? SELECTORS.pick1 : SELECTORS.pick0);
+    if (!btn) {
+      return {
+        ok: false,
+        reason: `pick button for ${sbsChoiceLabel(which)} not found`,
+      };
+    }
+
+    // Already on the right choice — do not click again (toggle would clear it).
+    let state = isSbsChoiceSelected(which);
+    if (state.selected) {
+      const categoryValue = ensureSbsCategory(which);
+      return {
+        ok: true,
+        choice: which,
+        taskKind: TASK_KINDS.SBS,
+        label: sbsChoiceLabel(which),
+        selected: true,
+        status: state.status,
+        category: categoryValue,
+        method: "already-selected",
+      };
+    }
+
+    // If the other button is pressed, click our target once to switch.
+    // If neither is pressed, click our target once to select.
+    pointerClick(btn);
+    await sleep(80);
+    state = isSbsChoiceSelected(which);
+
+    if (!state.selected) {
+      pressSbsHotkey(which);
+      await sleep(80);
+      state = isSbsChoiceSelected(which);
+    }
+
+    // Always write the hidden category the form POSTs (page JS may be slow / missed).
+    const categoryValue = ensureSbsCategory(which);
+    state = isSbsChoiceSelected(which);
+
+    // If UI still not pressed, force aria state for visual feedback (category is source of truth).
+    if (btn.getAttribute("aria-pressed") !== "true") {
+      btn.setAttribute("aria-pressed", "true");
+      btn.classList.add("chosen");
+    }
+    if (other?.getAttribute("aria-pressed") === "true") {
+      other.setAttribute("aria-pressed", "false");
+      other.classList.remove("chosen");
+    }
+    const statusEl = document.querySelector(SELECTORS.status);
+    if (statusEl && /not chosen/i.test(textOf(statusEl))) {
+      statusEl.textContent = `${sbsChoiceLabel(which)} is better`;
+    }
+
+    const finalState = isSbsChoiceSelected(which);
+    const selected = finalState.selected || Boolean(readSbsCategory()?.includes(sbsChoiceName(which)));
+    return {
+      ok: selected,
+      choice: which,
+      taskKind: TASK_KINDS.SBS,
+      label: sbsChoiceLabel(which),
+      selected,
+      status: finalState.status || textOf(statusEl),
+      category: categoryValue,
+      method: "pick-button",
+      reason: selected ? undefined : "failed to select Image 1/2 pick button",
+    };
+  }
+
+  async function clickPanel(which) {
     const choice = which === "B" ? "B" : "A";
     const kind = detectTaskKind();
     if (kind === TASK_KINDS.SBS) return clickSbsPick(choice);

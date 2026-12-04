@@ -1245,8 +1245,14 @@ async function runOneTask() {
   setPhase("select", `Selecting ${choiceLabel(parsed.choice)} on annotation page…`);
   await showTabForPhase("select");
   const sel = await sendToTab(annId, "ANNOTATION_SELECT", { choice: parsed.choice });
-  if (!sel?.ok) throw new Error(sel?.reason || "select failed");
-  log(`Selected ${choiceLabel(parsed.choice)}`);
+  if (!sel?.ok || sel?.selected === false) {
+    throw new Error(sel?.reason || "select failed — Image 1/2 pick button not set");
+  }
+  log(
+    `Selected ${choiceLabel(parsed.choice)}` +
+      (sel.label ? ` (${sel.label})` : "") +
+      (sel.category ? ` category=${sel.category}` : "")
+  );
 
   if (state.mode === MODES.STEP) {
     setPhase("confirm_select", `Confirm selection ${choiceLabel(parsed.choice)}`);
