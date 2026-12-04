@@ -24,7 +24,7 @@ export const TASK_TYPE_LABELS = {
 /**
  * How images are given to ChatGPT.
  * - files: attach captured image bytes (original quality; hits upload limits)
- * - links: capture → rehost on ImgBB → paste public https URLs (avoids ChatGPT upload caps)
+ * - links: capture → rehost on Litterbox (Catbox) → paste public https URLs
  */
 export const IMAGE_INPUT = {
   FILES: "files",
@@ -35,15 +35,14 @@ export const DEFAULT_IMAGE_INPUT = IMAGE_INPUT.FILES;
 
 export const IMAGE_INPUT_LABELS = {
   [IMAGE_INPUT.FILES]: "Files",
-  [IMAGE_INPUT.LINKS]: "Links (ImgBB)",
+  [IMAGE_INPUT.LINKS]: "Links (Litterbox)",
 };
 
-/** Free ImgBB upload API — https://api.imgbb.com/ */
-export const IMGBB_UPLOAD_URL = "https://api.imgbb.com/1/upload";
-/** Hardcoded ImgBB API key for Links rehost. */
-export const IMGBB_API_KEY = "7cd57ba4c7bd120850dc0d745a7d612b";
-/** Public ImgBB link lifetime (1 hour). */
-export const DEFAULT_IMGBB_EXPIRATION_SEC = 60 * 60;
+/** Litterbox (Catbox temp host) — no API key; https://litterbox.catbox.moe/ */
+export const LITTERBOX_UPLOAD_URL =
+  "https://litterbox.catbox.moe/resources/internals/api.php";
+/** Allowed: 1h | 12h | 24h | 72h */
+export const LITTERBOX_EXPIRATION = "1h";
 
 export const MAX_TASKS_PER_HIT = 20;
 

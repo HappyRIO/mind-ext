@@ -7,9 +7,8 @@ import {
   IMAGE_INPUT,
   DEFAULT_IMAGE_INPUT,
   IMAGE_INPUT_LABELS,
-  IMGBB_UPLOAD_URL,
-  IMGBB_API_KEY,
-  DEFAULT_IMGBB_EXPIRATION_SEC,
+  LITTERBOX_UPLOAD_URL,
+  LITTERBOX_EXPIRATION,
   MAX_TASKS_PER_HIT,
   IMAGE_LOAD_MIN_MS,
   IMAGE_LOAD_MAX_MS,
@@ -67,7 +66,6 @@ function publicState() {
     taskTypeLabel: TASK_TYPE_LABELS[state.taskType] || state.taskType,
     imageInput: state.imageInput,
     imageInputLabel: IMAGE_INPUT_LABELS[state.imageInput] || state.imageInput,
-    hasImgbbKey: Boolean(String(IMGBB_API_KEY || "").trim()),
     running: state.running,
     phase: state.phase,
     status: state.status,
@@ -794,74 +792,63 @@ function imageLinkLabel(filename, index, total, refsLen) {
   return `Image ${index + 1}`;
 }
 
+function base64ToBlob(base64, mime = "image/png") {
+  let b64 = String(base64 || "");
+  if (b64.includes(",")) b64 = b64.split(",").pop();
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Blob([bytes], { type: mime || "image/png" });
+}
+
 /**
- * Upload one captured image to ImgBB; returns a public https URL ChatGPT can fetch.
+ * Upload one captured image to Litterbox; returns a public https URL ChatGPT can fetch.
+ * No API key. Expiry via time=1h|12h|24h|72h.
  */
-async function uploadImageToImgbb({ base64, filename }) {
-  const key = String(IMGBB_API_KEY || "").trim();
-  if (!key) {
-    throw new Error("ImgBB API key missing in shared/constants.js (IMGBB_API_KEY)");
-  }
+async function uploadImageToLitterbox({ base64, mime, filename }) {
   let b64 = String(base64 || "");
   if (b64.includes(",")) b64 = b64.split(",").pop();
   if (!b64) throw new Error(`empty image data for ${filename || "image"}`);
 
-  const expiration = DEFAULT_IMGBB_EXPIRATION_SEC;
-  const qs = new URLSearchParams({
-    key,
-    expiration: String(expiration),
-  });
-  const body = new URLSearchParams();
-  body.set("image", b64);
-  body.set("name", String(filename || "image.png").replace(/[^\w.-]+/g, "_"));
+  const safeName = String(filename || "image.png").replace(/[^\w.-]+/g, "_");
+  const blob = base64ToBlob(b64, mime || "image/png");
+  const file = new File([blob], safeName, { type: mime || "image/png" });
 
   let lastErr;
   for (let attempt = 1; attempt <= 3; attempt++) {
     assertRunning();
     try {
-      const res = await fetch(`${IMGBB_UPLOAD_URL}?${qs.toString()}`, {
+      const form = new FormData();
+      form.append("reqtype", "fileupload");
+      form.append("time", LITTERBOX_EXPIRATION);
+      form.append("fileToUpload", file, safeName);
+
+      const res = await fetch(LITTERBOX_UPLOAD_URL, {
         method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: body.toString(),
+        body: form,
       });
-      const json = await res.json().catch(() => null);
-      if (!res.ok || !json?.success) {
-        const msg =
-          json?.error?.message ||
-          json?.status_txt ||
-          `HTTP ${res.status}`;
-        throw new Error(msg);
+      const text = (await res.text()).trim();
+      if (!res.ok) {
+        throw new Error(text || `HTTP ${res.status}`);
       }
-      const url =
-        json?.data?.image?.url ||
-        json?.data?.url ||
-        json?.data?.display_url ||
-        "";
-      if (!/^https?:\/\//i.test(url)) {
-        throw new Error("ImgBB response missing public image URL");
+      if (!/^https?:\/\//i.test(text)) {
+        throw new Error(text.slice(0, 160) || "Litterbox response missing public URL");
       }
-      return {
-        url,
-        deleteUrl: json?.data?.delete_url || null,
-        size: json?.data?.size,
-      };
+      return { url: text, host: "litterbox" };
     } catch (err) {
       lastErr = err;
       await sleep(400 * attempt);
     }
   }
   throw new Error(
-    `ImgBB upload failed for ${filename || "image"}: ${lastErr?.message || lastErr}`
+    `Litterbox upload failed for ${filename || "image"}: ${lastErr?.message || lastErr}`
   );
 }
 
 /**
- * Capture page images, rehost each on ImgBB, return labeled public URLs.
+ * Capture page images, rehost each on Litterbox, return labeled public URLs.
  */
 async function buildRehostedLinkPayload(extract, annotationTabId) {
-  if (!String(IMGBB_API_KEY || "").trim()) {
-    throw new Error("ImgBB API key missing in shared/constants.js (IMGBB_API_KEY)");
-  }
   const images = await buildImagePayload(extract, annotationTabId);
   if (!images.length) throw new Error("no images captured to rehost");
 
@@ -872,20 +859,20 @@ async function buildRehostedLinkPayload(extract, annotationTabId) {
     const img = images[i];
     setPhase(
       "fetch_images",
-      `Rehosting image ${i + 1}/${images.length} on ImgBB…`
+      `Rehosting image ${i + 1}/${images.length} on Litterbox…`
     );
-    log(`Rehosting ${i + 1}/${images.length} → ImgBB (${img.filename})`);
-    const uploaded = await uploadImageToImgbb(img);
+    log(`Rehosting ${i + 1}/${images.length} → Litterbox (${img.filename})`);
+    const uploaded = await uploadImageToLitterbox(img);
     items.push({
       label: imageLinkLabel(img.filename, i, images.length, refsLen),
       url: uploaded.url,
       filename: img.filename,
-      host: "imgbb",
+      host: "litterbox",
     });
     if (i < images.length - 1) await sleep(350);
   }
   log(
-    `Prepared ${items.length} ImgBB links for ChatGPT (expiry ${Math.round(DEFAULT_IMGBB_EXPIRATION_SEC / 3600)}h)`
+    `Prepared ${items.length} Litterbox links for ChatGPT (expiry ${LITTERBOX_EXPIRATION})`
   );
   return items;
 }
@@ -1840,7 +1827,7 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
 
   assertRunning();
   if (useLinks) {
-    setPhase("fetch_images", "Capturing + rehosting images on ImgBB…");
+    setPhase("fetch_images", "Capturing + rehosting images on Litterbox…");
     linkItems = await buildRehostedLinkPayload(extract, annId);
   } else {
     setPhase("fetch_images", "Downloading images for ChatGPT paste…");
