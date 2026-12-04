@@ -10,6 +10,9 @@ import {
   IMAGE_LOAD_POLL_MS,
   PASTE_GAP_MS,
   CHATGPT_EVAL_SUFFIX,
+  IMAGE_COMPRESS_MAX_EDGE,
+  IMAGE_COMPRESS_JPEG_QUALITY,
+  IMAGE_MAX_BASE64_CHARS,
   CHAT_REPLY_TIMEOUT_MS,
   CHAT_REPLY_HARD_TIMEOUT_MS,
   EXPIRE_POLL_MS,
@@ -83,9 +86,10 @@ function maxTasksCap() {
   return state.maxTasks || MAX_TASKS_PER_HIT;
 }
 
-/** Append the evaluation-only instruction to every ChatGPT paste. */
+/** Append EVALUATION ONLY suffix — SBS response mode only (not Prompt A/B). */
 function withEvalSuffix(prompt) {
   const base = String(prompt || "").trimEnd();
+  if (state.taskType !== TASK_TYPES.SBS_EDITING) return base;
   const suffix = CHATGPT_EVAL_SUFFIX;
   if (!base) return suffix;
   if (/EVALUATION ONLY:/i.test(base)) return base;
@@ -681,6 +685,188 @@ function arrayBufferToBase64(buf) {
   return btoa(binary);
 }
 
+function base64ToUint8Array(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+/**
+ * Keep original bytes unless this single image would blow the 64MiB message cap.
+ * When needed, compress gently first (2048px / q0.92), then step down.
+ */
+async function maybeCompressImageForMessage({ base64, mime, filename }) {
+  if (!base64) return { base64, mime, filename, compressed: false };
+  if (base64.length <= IMAGE_MAX_BASE64_CHARS) {
+    return { base64, mime, filename, compressed: false };
+  }
+
+  log(
+    `Image ${filename || "?"} is ~${Math.round(base64.length / 1024 / 1024)}MiB base64 — compressing for message limit`,
+    "warn"
+  );
+
+  try {
+    const bytes = base64ToUint8Array(base64);
+    const blob = new Blob([bytes], { type: mime || "image/png" });
+    const bitmap = await createImageBitmap(blob);
+    const srcW = bitmap.width;
+    const srcH = bitmap.height;
+
+    const attempts = [
+      { maxEdge: IMAGE_COMPRESS_MAX_EDGE, quality: IMAGE_COMPRESS_JPEG_QUALITY },
+      { maxEdge: 1536, quality: 0.88 },
+      { maxEdge: 1280, quality: 0.82 },
+      { maxEdge: 1024, quality: 0.75 },
+    ];
+
+    let last = null;
+    for (const { maxEdge, quality } of attempts) {
+      const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+      const tw = Math.max(1, Math.round(srcW * scale));
+      const th = Math.max(1, Math.round(srcH * scale));
+      const canvas = new OffscreenCanvas(tw, th);
+      canvas.getContext("2d").drawImage(bitmap, 0, 0, tw, th);
+      const outBlob = await canvas.convertToBlob({
+        type: "image/jpeg",
+        quality,
+      });
+      const outBuf = await outBlob.arrayBuffer();
+      const outB64 = arrayBufferToBase64(outBuf);
+      last = {
+        base64: outB64,
+        mime: "image/jpeg",
+        filename: String(filename || "image.jpg").replace(/\.\w+$/i, ".jpg"),
+        compressed: true,
+        width: tw,
+        height: th,
+        quality,
+      };
+      if (outB64.length <= IMAGE_MAX_BASE64_CHARS) {
+        bitmap.close?.();
+        log(
+          `Compressed ${filename}: ${srcW}x${srcH} → ${tw}x${th} q=${quality} (~${Math.round(outB64.length / 1024)}KB)`
+        );
+        return last;
+      }
+    }
+    bitmap.close?.();
+    return last || { base64, mime, filename, compressed: false };
+  } catch (err) {
+    log(`Image compress failed (${filename}): ${err?.message || err}`, "warn");
+    return { base64, mime, filename, compressed: false };
+  }
+}
+
+async function prepareImagesForPaste(images) {
+  const out = [];
+  let compressedCount = 0;
+  for (const img of images || []) {
+    const prepared = await maybeCompressImageForMessage(img);
+    if (prepared.compressed) compressedCount += 1;
+    out.push({
+      base64: prepared.base64,
+      mime: prepared.mime,
+      filename: prepared.filename,
+    });
+  }
+  const totalChars = out.reduce((n, i) => n + (i.base64?.length || 0), 0);
+  log(
+    `Images ready for paste: ${out.length}, ~${Math.round(totalChars / 1024)}KB base64` +
+      (compressedCount
+        ? ` (${compressedCount} compressed for size limit)`
+        : " (original quality)")
+  );
+  return out;
+}
+
+/**
+ * Paste images one-at-a-time so no single tabs.sendMessage carries the full set.
+ */
+async function pastePromptAndImages(gptId, prompt, images) {
+  const clear = await sendToTab(
+    gptId,
+    "CHATGPT_CLEAR_COMPOSER",
+    undefined,
+    { retries: 2, timeoutMs: 30000, injectTimeoutMs: 15000 }
+  );
+  if (!clear?.ok) {
+    return { ok: false, reason: clear?.reason || "failed to clear ChatGPT composer" };
+  }
+
+  const attached = [];
+  for (let i = 0; i < images.length; i++) {
+    assertRunning();
+    setPhase("paste", `Pasting image ${i + 1}/${images.length} into ChatGPT…`);
+    // Final gate: compress this one image only if it alone exceeds the message budget.
+    const img = await maybeCompressImageForMessage(images[i]);
+    const result = await sendToTab(
+      gptId,
+      "CHATGPT_ATTACH_IMAGE",
+      {
+        base64: img.base64,
+        mime: img.mime || "image/png",
+        filename: img.filename || `img-${i + 1}.png`,
+      },
+      { retries: 2, retryDelayMs: 1000, timeoutMs: 120000, injectTimeoutMs: 15000 }
+    );
+    attached.push({ index: i, ...(result || {}) });
+    if (!result?.ok) {
+      return {
+        ok: false,
+        reason: result?.reason || `failed attaching image ${i + 1}`,
+        attached,
+        attachmentCount: result?.attachmentCount,
+        expected: images.length,
+      };
+    }
+    if (i < images.length - 1) await sleep(PASTE_GAP_MS);
+  }
+
+  if (prompt) {
+    setPhase("paste", "Pasting prompt text into ChatGPT…");
+    const textResult = await sendToTab(
+      gptId,
+      "CHATGPT_INSERT_TEXT",
+      { prompt },
+      { retries: 2, timeoutMs: 60000, injectTimeoutMs: 15000 }
+    );
+    if (!textResult?.ok) {
+      return {
+        ok: false,
+        reason: textResult?.reason || "failed to insert prompt text",
+        attached,
+        attachmentCount: textResult?.attachmentCount,
+        textLength: textResult?.textLength,
+        expected: images.length,
+      };
+    }
+    return {
+      ok: true,
+      attached,
+      attachmentCount: textResult.attachmentCount,
+      textLength: textResult.textLength,
+      expected: images.length,
+      hasComposer: true,
+    };
+  }
+
+  const snap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
+    timeoutMs: 15000,
+    injectTimeoutMs: 15000,
+  }).catch(() => null);
+
+  return {
+    ok: true,
+    attached,
+    attachmentCount: snap?.attachmentCount ?? images.length,
+    textLength: snap?.textLength ?? 0,
+    expected: images.length,
+    hasComposer: true,
+  };
+}
+
 async function ensureImageCorsUnlock() {
   // Let the annotation page fetch/canvas-export cross-origin proxy images.
   const rules = [
@@ -772,11 +958,55 @@ async function fetchImageAsBase64(url, referer) {
 async function buildImagePayload(extract, annotationTabId) {
   await ensureImageCorsUnlock();
 
-  // 1) Capture from the annotation page (page-fetch after CORS unlock)
+  // 1) One-by-one page export (keeps each tabs message under 64MiB; original quality)
+  if (annotationTabId) {
+    try {
+      const listed = await sendToTab(annotationTabId, "ANNOTATION_LIST_IMAGES", undefined, {
+        retries: 2,
+        timeoutMs: 15000,
+        injectTimeoutMs: 4000,
+      });
+      if (listed?.ok && Array.isArray(listed.items) && listed.items.length) {
+        const images = [];
+        for (let i = 0; i < listed.items.length; i++) {
+          const meta = listed.items[i];
+          log(`Exporting page image ${i + 1}/${listed.items.length}: ${meta.filename}`);
+          const one = await sendToTab(
+            annotationTabId,
+            "ANNOTATION_EXPORT_IMAGE",
+            { index: i },
+            { retries: 2, timeoutMs: 90000, injectTimeoutMs: 4000 }
+          );
+          if (one?.ok && one.base64) {
+            images.push({
+              base64: one.base64,
+              mime: one.mime || "image/png",
+              filename: one.filename || meta.filename,
+            });
+          } else if (one?.needsRemoteFetch && one?.src) {
+            const remote = await fetchImageAsBase64(one.src, listed.pageUrl || extract.url);
+            images.push({
+              base64: remote.base64,
+              mime: remote.mime,
+              filename: one.filename || meta.filename,
+            });
+          } else {
+            throw new Error(one?.reason || `export failed for ${meta.filename}`);
+          }
+        }
+        log(`Captured ${images.length} images one-by-one from page`);
+        return prepareImagesForPaste(images);
+      }
+    } catch (err) {
+      log(`One-by-one page export failed: ${err?.message || err}`, "warn");
+    }
+  }
+
+  // 2) Bulk page export (legacy path; may hit 64MiB on huge sets)
   if (annotationTabId) {
     try {
       const exported = await sendToTab(annotationTabId, "ANNOTATION_EXPORT_IMAGES", undefined, {
-        retries: 2,
+        retries: 1,
         timeoutMs: 90000,
         injectTimeoutMs: 4000,
       });
@@ -800,9 +1030,11 @@ async function buildImagePayload(extract, annotationTabId) {
           throw new Error("some images still missing after page capture + remote fetch");
         }
         log(
-          `Captured ${images.length} images from page (${images.map((i) => i.method).join(", ")})`
+          `Captured ${images.length} images from page bulk export (${images.map((i) => i.method).join(", ")})`
         );
-        return images.map(({ base64, mime, filename }) => ({ base64, mime, filename }));
+        return prepareImagesForPaste(
+          images.map(({ base64, mime, filename }) => ({ base64, mime, filename }))
+        );
       }
       log(`Page image export unavailable: ${exported?.reason || "unknown"}`, "warn");
     } catch (err) {
@@ -810,7 +1042,7 @@ async function buildImagePayload(extract, annotationTabId) {
     }
   }
 
-  // 2) Fallback: fetch by URL from the extension worker
+  // 3) Fallback: fetch by URL from the extension worker
   const urls = [...(extract.references || []), extract.imageA, extract.imageB];
   const images = [];
   for (let i = 0; i < urls.length; i++) {
@@ -825,7 +1057,7 @@ async function buildImagePayload(extract, annotationTabId) {
     const { base64, mime } = await fetchImageAsBase64(url, extract.url);
     images.push({ base64, mime, filename: label });
   }
-  return images;
+  return prepareImagesForPaste(images);
 }
 
 async function notify(title, message) {
@@ -1150,21 +1382,11 @@ async function runOneTask() {
   assertRunning();
   setPhase("paste", "Pasting prompt + images into ChatGPT…");
   await showTabForPhase("paste");
-  // Multi-image paste + uploads can take minutes; don't use the short default.
-  const paste = await sendToTab(
+  // One image per tabs.sendMessage (+ JPEG compress) to stay under the 64MiB cap.
+  const paste = await pastePromptAndImages(
     gptId,
-    "CHATGPT_PASTE_ONLY",
-    {
-      prompt: withEvalSuffix(extract.prompt),
-      images,
-      pasteGapMs: PASTE_GAP_MS,
-    },
-    {
-      retries: 2,
-      retryDelayMs: 1500,
-      timeoutMs: 300000,
-      injectTimeoutMs: 20000,
-    }
+    withEvalSuffix(extract.prompt),
+    images
   );
   if (!paste?.ok) {
     throw new Error(

@@ -39,7 +39,16 @@ export const IMAGE_LOAD_MAX_MS = 10 * 60 * 1000;
 export const IMAGE_LOAD_POLL_MS = 10000;
 export const PASTE_GAP_MS = 1200;
 
-/** Appended at the end of every ChatGPT paste (task prompt + training feedback). */
+/**
+ * Compress only when a single tabs.sendMessage would risk Chrome's 64MiB cap.
+ * Prefer original pixels for evaluation quality.
+ */
+export const IMAGE_COMPRESS_MAX_EDGE = 2048;
+export const IMAGE_COMPRESS_JPEG_QUALITY = 0.92;
+/** Base64 char budget per message (~40MiB leaves headroom under 64MiB). */
+export const IMAGE_MAX_BASE64_CHARS = 40 * 1024 * 1024;
+
+/** Appended at the end of ChatGPT pastes in SBS response mode only. */
 export const CHATGPT_EVAL_SUFFIX =
   "(EVALUATION ONLY: Do NOT generate or edit any image. Read the official source instructions, compare Image 1 and Image 2 against the above prompt and references, and select the better candidate using the required evaluation format.)";
 /** Idle wait after send before giving up (extended while Thinking/streaming). */

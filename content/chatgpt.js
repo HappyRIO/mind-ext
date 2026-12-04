@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.23";
+  const BUILD = "0.2.32";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -774,6 +774,62 @@
           return waitUntilIdle(payload?.timeoutMs ?? 120000);
         case "CHATGPT_PASTE_ONLY":
           return pasteOnly(payload || {});
+        case "CHATGPT_CLEAR_COMPOSER": {
+          if (!findComposer()) {
+            return { ok: false, reason: "ChatGPT composer not found" };
+          }
+          const busy = isChatgptBusy();
+          if (busy.busy) {
+            return {
+              ok: false,
+              reason: `ChatGPT is still ${busy.reason || "busy"} — wait before paste`,
+              busy,
+            };
+          }
+          await clearComposer();
+          return { ok: true, ...composerSnapshot() };
+        }
+        case "CHATGPT_ATTACH_IMAGE": {
+          if (!findComposer()) {
+            return { ok: false, reason: "ChatGPT composer not found" };
+          }
+          const img = payload || {};
+          if (!img.base64) return { ok: false, reason: "missing image base64" };
+          const t0 = Date.now();
+          const result = await pasteImage(
+            img.base64,
+            img.mime || "image/jpeg",
+            img.filename || "image.jpg"
+          );
+          return {
+            ...result,
+            ms: Date.now() - t0,
+            attachmentCount: attachmentCount(),
+            ...composerSnapshot(),
+          };
+        }
+        case "CHATGPT_INSERT_TEXT": {
+          if (!findComposer()) {
+            return { ok: false, reason: "ChatGPT composer not found" };
+          }
+          const prompt = payload?.prompt || "";
+          if (!prompt) return { ok: false, reason: "missing prompt text" };
+          const textResult = await insertText(prompt);
+          if (!textResult.ok) {
+            return { ok: false, reason: "failed to insert prompt text" };
+          }
+          const snap = composerSnapshot();
+          if (snap.textLength < Math.min(20, prompt.trim().length)) {
+            return {
+              ok: false,
+              reason: "prompt text not visible in composer after insert",
+              ...snap,
+            };
+          }
+          return { ok: true, ...snap };
+        }
+        case "CHATGPT_COMPOSER_SNAPSHOT":
+          return { ok: true, ...composerSnapshot(), hasComposer: Boolean(findComposer()) };
         case "CHATGPT_SEND":
           return sendMessage();
         case "CHATGPT_WAIT_REPLY":

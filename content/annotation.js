@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.29";
+  const BUILD = "0.2.32";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -270,14 +270,66 @@
     }
   }
 
-  async function exportTaskImages() {
+  function listTaskImageElements() {
     const refs = collectReferenceImages();
     const { imgA, imgB } = getGeneratedImageElements();
-    const list = [
+    return [
       ...refs.map((img, i) => ({ img, filename: `reference-${i + 1}.png` })),
       { img: imgA, filename: "image-A.png" },
       { img: imgB, filename: "image-B.png" },
     ];
+  }
+
+  function listTaskImagesMeta() {
+    const list = listTaskImageElements();
+    return {
+      ok: true,
+      pageUrl: location.href,
+      items: list.map(({ img, filename }, index) => ({
+        index,
+        filename,
+        present: Boolean(img),
+        src: (img?.currentSrc || img?.src || "").slice(0, 180),
+      })),
+    };
+  }
+
+  async function exportTaskImageAt(index) {
+    const list = listTaskImageElements();
+    const item = list[index];
+    if (!item) return { ok: false, reason: `image index ${index} out of range` };
+    if (!item.img) return { ok: false, reason: `missing image element for ${item.filename}` };
+    const captured = await captureImgElement(item.img);
+    if (captured.ok) {
+      return {
+        ok: true,
+        index,
+        filename: item.filename,
+        base64: captured.base64,
+        mime: captured.mime || "image/png",
+        method: captured.method,
+        src: captured.src,
+      };
+    }
+    if (captured.needsRemoteFetch) {
+      return {
+        ok: false,
+        needsRemoteFetch: true,
+        index,
+        filename: item.filename,
+        src: captured.src,
+        reason: captured.reason,
+      };
+    }
+    return {
+      ok: false,
+      reason: `capture failed for ${item.filename}: ${captured.reason}`,
+      src: captured.src,
+    };
+  }
+
+  async function exportTaskImages() {
+    const list = listTaskImageElements();
 
     const images = [];
     const pendingRemote = [];
@@ -286,6 +338,7 @@
       if (!img) {
         return { ok: false, reason: `missing image element for ${filename}` };
       }
+      // Original quality — caller pastes one-by-one / compresses only if over budget.
       const captured = await captureImgElement(img);
       if (captured.ok) {
         images.push({
@@ -1217,6 +1270,10 @@
           return { ok: true, fingerprint: taskFingerprint(), isAnnotationPage: isAnnotationPage() };
         case "ANNOTATION_EXPORT_IMAGES":
           return exportTaskImages();
+        case "ANNOTATION_LIST_IMAGES":
+          return listTaskImagesMeta();
+        case "ANNOTATION_EXPORT_IMAGE":
+          return exportTaskImageAt(Number(payload?.index));
         default:
           return { ok: false, reason: `unknown type ${type}` };
       }

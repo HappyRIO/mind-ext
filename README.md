@@ -22,7 +22,7 @@ Switch in the side panel (also auto-detected from the open annotation page):
    - Sync completed count from page when visible, or from the side panel “Already completed” field
 2. Wait for generated images to load (10–30s poll).
 3. Read prompt + reference images + Image A/B (or 1/2) from the annotation page.
-4. Paste into ChatGPT in order: **references → Image A → Image B**, then site prompt text, ending with the evaluation-only instruction (do not generate/edit images).
+4. Paste into ChatGPT in order: **references → Image A → Image B**, then site prompt text. In **SBS response** mode, the paste ends with the evaluation-only instruction (do not generate/edit images).
 5. Send chat, parse:
 
 ```text
