@@ -122,12 +122,20 @@ function renderPageStatus(pageStatus) {
   const p = pageStatus.progress;
   if (p?.current != null) {
     const stage =
-      p.source === "sbs-training" && p.trainingStage != null
+      (p.source === "sbs-training" || p.source === "sbs-training-completed") &&
+      p.trainingStage != null
         ? ` · stage ${p.trainingStage}/${p.trainingStages}`
         : "";
-    els.detectedTask.textContent = `Task ${p.current} / ${p.total} (done ${p.completed})${stage}`;
+    const train = p.training || String(p.source || "").startsWith("sbs-training")
+      ? " training"
+      : "";
+    els.detectedTask.textContent = `Task ${p.current} / ${p.total} (done ${p.completed})${train}${stage}`;
   } else {
     els.detectedTask.textContent = "not shown on page";
+  }
+
+  if (pageStatus.feedback?.kind && pageStatus.feedback.kind !== "none") {
+    els.detectedTask.title = pageStatus.feedback.text?.slice(0, 240) || "";
   }
 }
 

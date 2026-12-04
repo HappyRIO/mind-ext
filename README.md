@@ -34,7 +34,10 @@ Confidence: Low
 
 6. If **Extra Low** or **Tie**: do not select; wait until the task expires / next pair appears (auto-clicks OK).
 7. Otherwise select the winning image on the site and submit (per mode).
-8. After **20** completed tasks in the HIT (including manual ones): stop the extension and notify you. Website is not force-closed.
+8. **SBS training feedback**
+   - Correct (`You are right!…`): paste feedback into ChatGPT, then click **To the next task!**
+   - Wrong: paste feedback into ChatGPT, select the other image, resubmit (up to 3 retries)
+9. After **20** HIT tasks (or **40** training tasks when the page reports that): stop the extension and notify you. Website is not force-closed.
 
 ## Setup
 

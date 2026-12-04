@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.26";
+  const BUILD = "0.2.28";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -35,6 +35,7 @@
     pick0: "#pick0",
     pick1: "#pick1",
     status: "#status",
+    nextTask: "#nextTaskBtn",
   };
 
   function detectTaskKind() {
@@ -827,6 +828,31 @@
       }
     }
 
+    // SBS training overall: "You have completed 1/40 training tasks"
+    for (const t of snippets) {
+      const m = t.match(
+        /You have completed\s+(\d+)\s*\/\s*(\d+)\s+training tasks/i
+      );
+      if (m) {
+        const completed = Number(m[1]);
+        const total = Number(m[2]);
+        const stage = t.match(/Training\s+stage\s+(\d+)\s*\/\s*(\d+)/i);
+        const taskOf = t.match(/[—\-–]\s*task\s+(\d+)\s+of\s+(\d+)/i);
+        return {
+          current: Math.min(total, completed + 1),
+          total,
+          completed,
+          source: "sbs-training-completed",
+          training: true,
+          trainingStage: stage ? Number(stage[1]) : null,
+          trainingStages: stage ? Number(stage[2]) : null,
+          stageTask: taskOf ? Number(taskOf[1]) : null,
+          stageTotal: taskOf ? Number(taskOf[2]) : null,
+          headerText: headerStrong || m[0],
+        };
+      }
+    }
+
     // SBS training: "Training stage 1/10: … — task 1 of 4."
     for (const t of snippets) {
       const stage = t.match(/Training\s+stage\s+(\d+)\s*\/\s*(\d+)/i);
@@ -839,6 +865,7 @@
           total,
           completed: Math.max(0, current - 1),
           source: "sbs-training",
+          training: true,
           trainingStage: Number(stage[1]),
           trainingStages: Number(stage[2]),
           headerText: (headerStrong || headerRow || "").slice(0, 120) || stage[0],
@@ -870,12 +897,230 @@
     };
   }
 
+  function isTrainingPage() {
+    const progress = detectTaskProgress();
+    if (progress?.training || String(progress?.source || "").startsWith("sbs-training")) {
+      return true;
+    }
+    const head = textOf(document.body).slice(0, 4000);
+    return (
+      /You have completed\s+\d+\s*\/\s*\d+\s+training tasks/i.test(head) ||
+      /Training stage\s+\d+\s*\/\s*\d+/i.test(head)
+    );
+  }
+
+  function cleanAlertText(el) {
+    if (!el) return "";
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll("button.btn-close, .btn-close").forEach((b) => b.remove());
+    return textOf(clone).replace(/\s+/g, " ").trim();
+  }
+
+  /**
+   * Training / ground-truth feedback after submit.
+   * Correct: alert-success "You are right!…" + #nextTaskBtn
+   * Wrong: alert-danger/warning (exact markup TBD) — same sample must be retried
+   */
+  function readTrainingFeedback() {
+    const nextBtn = document.querySelector(SELECTORS.nextTask);
+    const nextVisible = Boolean(
+      nextBtn &&
+        getComputedStyle(nextBtn).display !== "none" &&
+        getComputedStyle(nextBtn).visibility !== "hidden"
+    );
+
+    const candidates = [
+      ...document.querySelectorAll(
+        '.alert[data-wiki-hints-panel], .alert[role="alert"], .alert-success, .alert-danger, .alert-warning, .alert-info'
+      ),
+    ].filter((el) => !el.closest(".modal"));
+
+    let kind = "none";
+    let text = "";
+    let alertClass = "";
+
+    for (const el of candidates) {
+      const t = cleanAlertText(el);
+      if (!t || t.length < 10) continue;
+      // Ignore giant instruction copy accidentally classed as alert
+      if (t.length > 4000) continue;
+
+      const cls = el.className || "";
+      if (/you are right/i.test(t) || (/^right[!]/i.test(t) && /alert-success/i.test(cls))) {
+        kind = "correct";
+        text = t;
+        alertClass = cls;
+        break;
+      }
+      if (
+        /alert-danger|alert-warning/i.test(cls) ||
+        /\b(incorrect|not right|wrong answer|try again|unfortunately|should have chosen|please (?:re-?try|choose)|hint:)/i.test(
+          t
+        )
+      ) {
+        kind = "wrong";
+        text = t;
+        alertClass = cls;
+        break;
+      }
+      if (/alert-success/i.test(cls) && /\b(right|correct|good job|well done)\b/i.test(t)) {
+        kind = "correct";
+        text = t;
+        alertClass = cls;
+        break;
+      }
+      // Generic visible post-submit hint panel
+      if (!text && /alert-/i.test(cls)) {
+        text = t;
+        alertClass = cls;
+        if (/alert-success/i.test(cls)) kind = "correct";
+        else if (/alert-danger|alert-warning/i.test(cls)) kind = "wrong";
+        else kind = "info";
+      }
+    }
+
+    if (kind === "none" && nextVisible) {
+      kind = "correct";
+    }
+
+    // Heuristic: feedback often names the better image
+    let suggestedChoice = null;
+    const blob = text || "";
+    if (
+      /\bimage\s*2\s*(?:is\s+)?(?:better|wins|correct|right)\b/i.test(blob) ||
+      /\b(?:choose|select|pick)\s*image\s*2\b/i.test(blob) ||
+      /\bcorrect(?:\s+answer)?(?:\s+is)?\s*image\s*2\b/i.test(blob)
+    ) {
+      suggestedChoice = "B";
+    } else if (
+      /\bimage\s*1\s*(?:is\s+)?(?:better|wins|correct|right)\b/i.test(blob) ||
+      /\b(?:choose|select|pick)\s*image\s*1\b/i.test(blob) ||
+      /\bcorrect(?:\s+answer)?(?:\s+is)?\s*image\s*1\b/i.test(blob)
+    ) {
+      suggestedChoice = "A";
+    }
+
+    return {
+      ok: true,
+      kind,
+      text,
+      alertClass,
+      hasNextTask: nextVisible,
+      nextHref: nextBtn?.getAttribute("href") || null,
+      training: isTrainingPage(),
+      suggestedChoice,
+      fingerprint: taskFingerprint(),
+    };
+  }
+
+  async function waitForTrainingFeedback({
+    previousFingerprint = null,
+    previousFeedbackText = null,
+    timeoutMs = 60000,
+    pollMs = 500,
+  } = {}) {
+    const start = Date.now();
+    const prevText = (previousFeedbackText || "").trim();
+    while (Date.now() - start < timeoutMs) {
+      const fb = readTrainingFeedback();
+      if (fb.kind === "correct" || fb.kind === "wrong" || fb.hasNextTask) {
+        // After a retry submit, ignore the stale wrong banner until it changes.
+        if (
+          prevText &&
+          fb.text &&
+          fb.text.trim() === prevText &&
+          fb.kind === "wrong"
+        ) {
+          await sleep(pollMs);
+          continue;
+        }
+        return { ...fb, waitedMs: Date.now() - start };
+      }
+      const fp = taskFingerprint();
+      // Production path: task already advanced with no training alert.
+      // Never treat fingerprint change alone as "done" while training UI is
+      // present — the site often preloads the next sample under the banner,
+      // which used to make the extension paste that task into ChatGPT early.
+      if (
+        previousFingerprint &&
+        fp &&
+        fp !== previousFingerprint &&
+        !fb.training &&
+        fb.kind === "none" &&
+        !fb.hasNextTask &&
+        !document.querySelector(SELECTORS.nextTask)
+      ) {
+        return {
+          ok: true,
+          kind: "advanced",
+          text: "",
+          training: false,
+          hasNextTask: false,
+          fingerprint: fp,
+          waitedMs: Date.now() - start,
+        };
+      }
+      if (isExpirationModalVisible()) {
+        return {
+          ok: true,
+          kind: "expired",
+          text: "",
+          training: isTrainingPage(),
+          hasNextTask: false,
+          waitedMs: Date.now() - start,
+        };
+      }
+      // Still on training UI with no alert yet — keep waiting (do not advance).
+      // Fingerprint may already show the next sample under the banner; ignore that.
+      await sleep(pollMs);
+    }
+    return {
+      ok: false,
+      kind: "none",
+      reason: "timeout waiting for training feedback",
+      training: isTrainingPage(),
+      hasNextTask: Boolean(document.querySelector(SELECTORS.nextTask)),
+      text: readTrainingFeedback().text || "",
+      waitedMs: Date.now() - start,
+    };
+  }
+
+  function clickNextTask() {
+    const btn =
+      document.querySelector(SELECTORS.nextTask) ||
+      [...document.querySelectorAll("a.btn, button.btn")].find((el) =>
+        /to the next task/i.test(textOf(el))
+      );
+    if (!btn) return { ok: false, reason: "To the next task button not found" };
+
+    const href = btn.getAttribute?.("href") || btn.href || null;
+    try {
+      btn.focus?.();
+      btn.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, view: window })
+      );
+      btn.click();
+    } catch {
+      try {
+        btn.click();
+      } catch (err) {
+        if (href) {
+          location.href = href;
+          return { ok: true, via: "location", href };
+        }
+        return { ok: false, reason: String(err?.message || err) };
+      }
+    }
+    return { ok: true, clicked: true, href };
+  }
+
   function getPageStatus() {
     const annotation = isAnnotationPage();
     const kind = detectTaskKind();
     const timer = getTimerInfo();
     const progress = detectTaskProgress();
     const { imgA, imgB } = getGeneratedImageElements();
+    const feedback = readTrainingFeedback();
     return {
       ok: true,
       isAnnotationPage: annotation,
@@ -887,6 +1132,8 @@
       timerText: timer.text || "",
       remainingMs: timer.remainingMs || 0,
       progress,
+      training: isTrainingPage(),
+      feedback,
       fingerprint: annotation ? taskFingerprint() : null,
       imagesPresent: Boolean(imgA && imgB),
       imagesLoaded: Boolean(imgReady(imgA) && imgReady(imgB)),
@@ -930,6 +1177,12 @@
           return clickPanel(payload?.choice === "B" ? "B" : "A");
         case "ANNOTATION_SUBMIT":
           return submitSelection();
+        case "ANNOTATION_FEEDBACK":
+          return readTrainingFeedback();
+        case "ANNOTATION_WAIT_FEEDBACK":
+          return waitForTrainingFeedback(payload || {});
+        case "ANNOTATION_NEXT_TASK":
+          return clickNextTask();
         case "ANNOTATION_TIMER":
           return { ok: true, build: BUILD, ...getTimerInfo() };
         case "ANNOTATION_DISMISS_EXPIRE": {

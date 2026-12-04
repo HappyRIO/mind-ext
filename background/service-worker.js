@@ -23,6 +23,7 @@ const state = {
   phase: "idle",
   status: "Idle",
   taskIndex: 0,
+  maxTasks: MAX_TASKS_PER_HIT,
   logs: [],
   lastExtract: null,
   lastReply: null,
@@ -56,7 +57,7 @@ function publicState() {
     phase: state.phase,
     status: state.status,
     taskIndex: state.taskIndex,
-    maxTasks: MAX_TASKS_PER_HIT,
+    maxTasks: state.maxTasks || MAX_TASKS_PER_HIT,
     // Full buffer for Copy; UI still renders the latest slice
     logs: state.logs.slice(),
     lastParse: state.lastParse,
@@ -75,6 +76,20 @@ function choiceLabel(choice) {
   if (choice === "A") return sbs ? "Image 1" : "Image A";
   if (choice === "B") return sbs ? "Image 2" : "Image B";
   return `Image ${choice}`;
+}
+
+function maxTasksCap() {
+  return state.maxTasks || MAX_TASKS_PER_HIT;
+}
+
+function syncMaxTasksFromProgress(progress) {
+  if (!progress || !Number.isFinite(progress.total) || progress.total <= 0) return;
+  // Training is often 40; production HIT is 20. Prefer the larger live total.
+  const next = Math.max(1, Math.floor(progress.total));
+  if (next !== state.maxTasks) {
+    state.maxTasks = next;
+    log(`HIT/training size set to ${state.maxTasks} (from page progress)`);
+  }
 }
 
 function log(message, level = "info") {
@@ -835,9 +850,10 @@ async function ensureTabs() {
       injectTimeoutMs: 2500,
     });
     state.pageStatus = status;
+    if (status?.progress) syncMaxTasksFromProgress(status.progress);
     if (status?.progress?.completed != null) {
       state.taskIndex = Math.min(
-        MAX_TASKS_PER_HIT,
+        maxTasksCap(),
         Math.max(0, status.progress.completed)
       );
       emit();
@@ -957,9 +973,11 @@ async function prepareSession() {
     `Status: expired=${Boolean(status.expired || status.modalVisible)}, timer="${status.timerText || ""}"`
   );
 
+  if (status.progress) syncMaxTasksFromProgress(status.progress);
+
   if (status.progress?.completed != null && Number.isFinite(status.progress.completed)) {
     // Prefer page-detected progress when available
-    state.taskIndex = Math.min(MAX_TASKS_PER_HIT, Math.max(0, status.progress.completed));
+    state.taskIndex = Math.min(maxTasksCap(), Math.max(0, status.progress.completed));
     log(
       `Detected page progress: Task ${status.progress.current}/${status.progress.total} → completed ${state.taskIndex}`
     );
@@ -989,11 +1007,16 @@ async function prepareSession() {
     status = await probeAnnotationStatus();
   }
 
-  if (state.taskIndex >= MAX_TASKS_PER_HIT) {
-    throw new Error("HIT already at 20/20 completed — nothing to run");
+  if (state.taskIndex >= maxTasksCap()) {
+    throw new Error(
+      `Already at ${state.taskIndex}/${maxTasksCap()} completed — nothing to run`
+    );
   }
 
-  setPhase("prepare_done", `Ready — starting from completed ${state.taskIndex}/${MAX_TASKS_PER_HIT}`);
+  setPhase(
+    "prepare_done",
+    `Ready — starting from completed ${state.taskIndex}/${maxTasksCap()}`
+  );
   return status;
 }
 
@@ -1012,6 +1035,34 @@ async function runOneTask() {
   state.lastParse = null;
   state.parseAttempts = 0;
   emit();
+
+  // Training guard: never extract/paste while a feedback banner or
+  // "To the next task!" is still on screen — that was re-loading the same
+  // (or preloaded next) sample into ChatGPT before the site advanced.
+  const pendingFb = await sendToTab(annId, "ANNOTATION_FEEDBACK").catch(() => null);
+  if (
+    pendingFb &&
+    (pendingFb.kind === "correct" ||
+      pendingFb.kind === "wrong" ||
+      pendingFb.hasNextTask)
+  ) {
+    log(
+      `Training feedback still on page (${pendingFb.kind}) — resolving before a new ChatGPT paste`,
+      "warn"
+    );
+    const fpNow =
+      pendingFb.fingerprint ||
+      (await sendToTab(annId, "ANNOTATION_FINGERPRINT").catch(() => null))?.fingerprint ||
+      `feedback-${Date.now()}`;
+    return handleAfterSubmit({
+      annId,
+      gptId,
+      fpBefore: fpNow,
+      submittedChoice: state.lastParse?.choice || "A",
+      retryDepth: 0,
+      previousFeedbackText: null,
+    });
+  }
 
   setPhase(
     "wait_images",
@@ -1278,17 +1329,291 @@ async function runOneTask() {
   assertRunning();
   setPhase("submit", "Submitting…");
   const fpBefore = extract.fingerprint;
+  let submittedChoice = parsed.choice;
   const sub = await sendToTab(annId, "ANNOTATION_SUBMIT");
   if (!sub?.ok) throw new Error(sub?.reason || "submit failed");
   log("Submitted");
 
-  // Wait for next task or hit end (background poll survives expire-modal reload)
+  return handleAfterSubmit({
+    annId,
+    gptId,
+    fpBefore,
+    submittedChoice,
+    retryDepth: 0,
+  });
+}
+
+/**
+ * After "To the next task!", wait until the success banner is gone and/or
+ * the task fingerprint changes. Training pages often already preload the next
+ * sample under the banner, so pre-submit fingerprint comparison is unreliable.
+ */
+async function waitForTrainingNextSettled(annId, fpAtFeedback, timeoutMs = 120000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    assertRunning();
+    try {
+      const fb = await sendToTab(annId, "ANNOTATION_FEEDBACK", undefined, {
+        retries: 1,
+        timeoutMs: 4000,
+        injectTimeoutMs: 4000,
+      });
+      const fp = fb?.fingerprint;
+      const cleared = fb?.kind === "none" && !fb?.hasNextTask;
+      const changed = Boolean(fpAtFeedback && fp && fp !== fpAtFeedback);
+      if (cleared || changed) {
+        // Brief settle so images/prompt finish swapping
+        await sleep(800);
+        return {
+          ok: true,
+          via: cleared ? "feedback-cleared" : "fingerprint",
+          fingerprint: fp,
+          waitedMs: Date.now() - start,
+        };
+      }
+    } catch (err) {
+      // Navigation mid-poll — keep trying
+      log(`Training next settle probe: ${err?.message || err}`, "warn");
+    }
+    await sleep(1000);
+  }
+  return { ok: false, reason: "timeout waiting after To the next task" };
+}
+
+/** Paste training-site feedback into ChatGPT for learning (text only). */
+async function pasteFeedbackToChatgpt(gptId, feedbackText, { waitReply = false } = {}) {
+  const text = String(feedbackText || "").trim();
+  if (!text) return { ok: false, reason: "empty feedback" };
+
+  const body =
+    `[Training feedback from annotation site]\n\n${text}\n\n` +
+    `(Use this feedback to improve the next Winner/Confidence judgments.)`;
+
+  assertRunning();
+  setPhase("paste", "Pasting training feedback into ChatGPT…");
+  await showTabForPhase("paste");
+
+  try {
+    await ensureChatgptReady(gptId);
+  } catch (err) {
+    return { ok: false, reason: `ChatGPT not ready: ${err?.message || err}` };
+  }
+
+  const idle = await sendToTab(
+    gptId,
+    "CHATGPT_WAIT_IDLE",
+    { timeoutMs: 120000 },
+    { retries: 1, timeoutMs: 130000, injectTimeoutMs: 12000 }
+  ).catch(() => null);
+  if (idle && idle.ok === false) {
+    log(`ChatGPT busy before feedback paste: ${idle.reason || "busy"}`, "warn");
+  }
+
+  const paste = await sendToTab(
+    gptId,
+    "CHATGPT_PASTE_ONLY",
+    { prompt: body, images: [], pasteGapMs: 400 },
+    { retries: 2, timeoutMs: 60000, injectTimeoutMs: 15000 }
+  );
+  if (!paste?.ok) return { ok: false, reason: paste?.reason || "feedback paste failed" };
+
+  const before = await sendToTab(gptId, "CHATGPT_MESSAGE_COUNT", undefined, {
+    timeoutMs: 15000,
+    injectTimeoutMs: 15000,
+  });
+  const sent = await sendToTab(gptId, "CHATGPT_SEND", undefined, {
+    timeoutMs: 30000,
+    injectTimeoutMs: 15000,
+  });
+  if (!sent?.ok) return { ok: false, reason: sent?.reason || "feedback send failed" };
+
+  if (waitReply) {
+    await sendToTab(
+      gptId,
+      "CHATGPT_WAIT_REPLY",
+      {
+        previousCount: before?.messageCount ?? 0,
+        timeoutMs: 180000,
+        hardTimeoutMs: 240000,
+        // Any substantial assistant reply — not Winner/Confidence
+        expect: [".{30,}"],
+      },
+      { retries: 1, timeoutMs: 260000, injectTimeoutMs: 15000 }
+    ).catch(() => null);
+  } else {
+    await sendToTab(
+      gptId,
+      "CHATGPT_WAIT_IDLE",
+      { timeoutMs: 180000 },
+      { retries: 1, timeoutMs: 190000, injectTimeoutMs: 12000 }
+    ).catch(() => null);
+  }
+
+  log(`Training feedback pasted to ChatGPT (${text.length} chars)`);
+  return { ok: true };
+}
+
+/**
+ * After submit:
+ * - Training correct → paste feedback, click "To the next task!"
+ * - Training wrong → paste feedback, pick the other image, resubmit
+ * - Otherwise → wait for next task fingerprint (production HIT)
+ */
+async function handleAfterSubmit({
+  annId,
+  gptId,
+  fpBefore,
+  submittedChoice,
+  retryDepth = 0,
+  previousFeedbackText = null,
+}) {
+  assertRunning();
+  setPhase("next", "Checking training feedback / next task…");
+  await showTabForPhase("next");
+
+  const feedback = await sendToTab(
+    annId,
+    "ANNOTATION_WAIT_FEEDBACK",
+    {
+      previousFingerprint: fpBefore,
+      previousFeedbackText,
+      timeoutMs: 45000,
+      pollMs: 400,
+    },
+    { retries: 2, timeoutMs: 55000, injectTimeoutMs: 15000 }
+  );
+
+  if (feedback?.kind === "expired") {
+    log("Task expired after submit — waiting for next pair", "warn");
+    const wait = await waitForNextAnnotationTask(annId, fpBefore, 16 * 60 * 1000, {
+      requireChange: true,
+    });
+    if (!wait?.ok) throw new Error(wait?.reason || "expire wait failed");
+    return { skipped: true };
+  }
+
+  if (feedback?.kind === "advanced") {
+    log("Task advanced without training feedback (production path)");
+    return { skipped: false, hitComplete: false };
+  }
+
+  const trainingLike =
+    Boolean(feedback?.training) ||
+    feedback?.kind === "correct" ||
+    feedback?.kind === "wrong" ||
+    Boolean(feedback?.hasNextTask);
+
+  if (trainingLike && (feedback?.kind === "correct" || feedback?.hasNextTask)) {
+    if (feedback.text) {
+      const pasted = await pasteFeedbackToChatgpt(gptId, feedback.text, { waitReply: false });
+      if (!pasted.ok) log(`Feedback paste skipped: ${pasted.reason}`, "warn");
+    }
+    assertRunning();
+    setPhase("next", "Correct — clicking To the next task…");
+    await showTabForPhase("next");
+    // Page may already show the next sample under the feedback banner —
+    // baseline fingerprint from the feedback screen, not pre-submit.
+    const fpAtFeedback =
+      feedback.fingerprint ||
+      (await sendToTab(annId, "ANNOTATION_FINGERPRINT").catch(() => null))?.fingerprint ||
+      fpBefore;
+    const clicked = await sendToTab(annId, "ANNOTATION_NEXT_TASK");
+    if (!clicked?.ok) {
+      throw new Error(clicked?.reason || "To the next task button missing");
+    }
+    log("Clicked To the next task!");
+
+    const settled = await waitForTrainingNextSettled(annId, fpAtFeedback, 120000);
+    if (!settled?.ok) {
+      try {
+        const hit = await sendToTab(annId, "ANNOTATION_HIT_STATUS");
+        if (hit?.hitLikelyComplete || !hit?.ok) return { hitComplete: true };
+      } catch {
+        return { hitComplete: true };
+      }
+      throw new Error(settled?.reason || "next training task not detected");
+    }
+    return { skipped: false, hitComplete: false, trainingCorrect: true };
+  }
+
+  if (trainingLike && feedback?.kind === "wrong") {
+    if (retryDepth >= 3) {
+      throw new Error("Training retry limit reached (still wrong after 3 attempts)");
+    }
+    log(
+      `Training feedback: WRONG (attempt ${retryDepth + 1}) — paste to ChatGPT and select other image`,
+      "warn"
+    );
+    if (feedback.text) {
+      const pasted = await pasteFeedbackToChatgpt(gptId, feedback.text, { waitReply: false });
+      if (!pasted.ok) log(`Feedback paste skipped: ${pasted.reason}`, "warn");
+    }
+
+    let nextChoice =
+      feedback.suggestedChoice === "A" || feedback.suggestedChoice === "B"
+        ? feedback.suggestedChoice
+        : submittedChoice === "A"
+          ? "B"
+          : "A";
+    // If suggestion equals what we already submitted, flip
+    if (nextChoice === submittedChoice) {
+      nextChoice = submittedChoice === "A" ? "B" : "A";
+    }
+
+    assertRunning();
+    setPhase("select", `Wrong answer — selecting ${choiceLabel(nextChoice)}…`);
+    await showTabForPhase("select");
+    const sel = await sendToTab(annId, "ANNOTATION_SELECT", { choice: nextChoice });
+    if (!sel?.ok || sel?.selected === false) {
+      throw new Error(sel?.reason || "retry select failed");
+    }
+    log(`Retry selected ${choiceLabel(nextChoice)}`);
+
+    if (state.mode === MODES.STEP || state.mode === MODES.HALF) {
+      setPhase("confirm_submit", `Confirm retry submit ${choiceLabel(nextChoice)}?`);
+      const action = await waitForConfirm("submit", {
+        choice: nextChoice,
+        choiceLabel: choiceLabel(nextChoice),
+        confidence: "Training retry",
+      });
+      if (action === "stop") throw new Error("Stopped by user");
+    }
+
+    assertRunning();
+    setPhase("submit", "Resubmitting corrected training answer…");
+    const fpRetry = (await sendToTab(annId, "ANNOTATION_FINGERPRINT"))?.fingerprint || fpBefore;
+    const sub2 = await sendToTab(annId, "ANNOTATION_SUBMIT");
+    if (!sub2?.ok) throw new Error(sub2?.reason || "retry submit failed");
+    log("Resubmitted after wrong training feedback");
+
+    return handleAfterSubmit({
+      annId,
+      gptId,
+      fpBefore: fpRetry,
+      submittedChoice: nextChoice,
+      retryDepth: retryDepth + 1,
+      previousFeedbackText: feedback.text || null,
+    });
+  }
+
+  // Default production: wait for next task fingerprint
   setPhase("next", "Waiting for next task…");
   const next = await waitForNextAnnotationTask(annId, fpBefore, 120000, {
     requireChange: true,
   });
 
   if (!next?.ok) {
+    // Maybe training feedback arrived late
+    const late = await sendToTab(annId, "ANNOTATION_FEEDBACK").catch(() => null);
+    if (late?.kind === "correct" || late?.kind === "wrong" || late?.hasNextTask) {
+      return handleAfterSubmit({
+        annId,
+        gptId,
+        fpBefore,
+        submittedChoice,
+        retryDepth,
+      });
+    }
     try {
       const hit = await sendToTab(annId, "ANNOTATION_HIT_STATUS");
       if (hit?.hitLikelyComplete || !hit?.ok) {
@@ -1316,11 +1641,11 @@ async function runLoop() {
     log(`Tabs ready — annotation=${state.annotationTabId}, chatgpt=${state.chatgptTabId}`);
     await prepareSession();
     log(
-      `Started in ${state.mode} / ${TASK_TYPE_LABELS[state.taskType] || state.taskType} at completed ${state.taskIndex}/${MAX_TASKS_PER_HIT}`
+      `Started in ${state.mode} / ${TASK_TYPE_LABELS[state.taskType] || state.taskType} at completed ${state.taskIndex}/${maxTasksCap()}`
     );
 
-    while (!state.stopRequested && state.taskIndex < MAX_TASKS_PER_HIT) {
-      setPhase("task", `Working task ${state.taskIndex + 1}/${MAX_TASKS_PER_HIT}`);
+    while (!state.stopRequested && state.taskIndex < maxTasksCap()) {
+      setPhase("task", `Working task ${state.taskIndex + 1}/${maxTasksCap()}`);
       const result = await runOneTask();
 
       if (result?.hitComplete) {
@@ -1336,6 +1661,7 @@ async function runLoop() {
       // Refresh page status (Detected task / timer / progress) for the new task;
       // otherwise the panel keeps showing what was read at Start.
       const fresh = await probeAnnotationStatus();
+      if (fresh?.progress) syncMaxTasksFromProgress(fresh.progress);
       const p = fresh?.progress;
       if (p && Number.isFinite(p.completed)) {
         log(`Next task on page: Task ${p.current}/${p.total} (done ${p.completed})`);
@@ -1344,12 +1670,12 @@ async function runLoop() {
             `Completed count synced from page: ${state.taskIndex} → ${p.completed}`,
             "warn"
           );
-          state.taskIndex = Math.min(MAX_TASKS_PER_HIT, Math.max(0, p.completed));
+          state.taskIndex = Math.min(maxTasksCap(), Math.max(0, p.completed));
           emit();
         }
       }
 
-      if (state.taskIndex >= MAX_TASKS_PER_HIT) break;
+      if (state.taskIndex >= maxTasksCap()) break;
     }
 
     state.running = false;
@@ -1398,7 +1724,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         if (!state.running) {
           const n = Number(payload?.completed);
           if (Number.isFinite(n)) {
-            state.taskIndex = Math.max(0, Math.min(MAX_TASKS_PER_HIT, Math.floor(n)));
+            state.taskIndex = Math.max(0, Math.min(maxTasksCap(), Math.floor(n)));
             emit();
           }
         }
