@@ -50,6 +50,21 @@
       </label>
     </section>
 
+    <section id="imgbbSettings" class="imgbb-settings hidden" aria-label="ImgBB settings">
+      <div class="imgbb-row">
+        <label class="imgbb-label" for="imgbbExpiration">Link expiry</label>
+        <select id="imgbbExpiration" class="imgbb-input">
+          <option value="3600">1 hour</option>
+          <option value="21600" selected>6 hours</option>
+          <option value="86400">24 hours</option>
+          <option value="604800">7 days</option>
+        </select>
+      </div>
+      <p class="imgbb-hint">
+        Links mode rehosts via ImgBB (API key built-in) so ChatGPT can fetch public image URLs.
+      </p>
+    </section>
+
     <section class="status-card">
       <div class="row">
         <span class="label">Task type</span>

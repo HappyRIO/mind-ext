@@ -3,6 +3,7 @@ import {
   DEFAULT_MODE,
   DEFAULT_TASK_TYPE,
   DEFAULT_IMAGE_INPUT,
+  DEFAULT_IMGBB_EXPIRATION_SEC,
   TASK_TYPES,
   TASK_TYPE_LABELS,
   IMAGE_INPUT_LABELS,
@@ -30,6 +31,8 @@ const els = {
   expiredState: $("expiredState"),
   timerState: $("timerState"),
   detectedTask: $("detectedTask"),
+  imgbbSettings: $("imgbbSettings"),
+  imgbbExpiration: $("imgbbExpiration"),
 };
 
 function formatChoice(choice, taskType) {
@@ -181,6 +184,14 @@ function render(state) {
     input.disabled = Boolean(state.running);
   });
 
+  const linksMode = state.imageInput === "links";
+  els.imgbbSettings.classList.toggle("hidden", !linksMode);
+  els.imgbbExpiration.disabled = Boolean(state.running);
+  const exp = String(state.imgbbExpiration || DEFAULT_IMGBB_EXPIRATION_SEC);
+  if (els.imgbbExpiration.value !== exp) {
+    els.imgbbExpiration.value = exp;
+  }
+
   els.phase.textContent = state.phase || "idle";
   els.tasks.textContent = `${state.taskIndex || 0} / ${state.maxTasks || 20}`;
   els.status.textContent = state.status || "";
@@ -308,6 +319,17 @@ document.querySelectorAll('input[name="imageInput"]').forEach((input) => {
     const res = await send(MSG.SET_IMAGE_INPUT, { imageInput: input.value });
     render(res || (await send(MSG.GET_STATE)));
   });
+});
+
+els.imgbbExpiration.addEventListener("change", async () => {
+  try {
+    const res = await send(MSG.SET_IMGBB_SETTINGS, {
+      expiration: Number(els.imgbbExpiration.value) || DEFAULT_IMGBB_EXPIRATION_SEC,
+    });
+    render(res || (await send(MSG.GET_STATE)));
+  } catch (err) {
+    els.status.textContent = String(err?.message || err);
+  }
 });
 
 chrome.runtime.onMessage.addListener((message) => {

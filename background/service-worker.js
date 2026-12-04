@@ -7,6 +7,9 @@ import {
   IMAGE_INPUT,
   DEFAULT_IMAGE_INPUT,
   IMAGE_INPUT_LABELS,
+  IMGBB_UPLOAD_URL,
+  IMGBB_API_KEY,
+  DEFAULT_IMGBB_EXPIRATION_SEC,
   MAX_TASKS_PER_HIT,
   IMAGE_LOAD_MIN_MS,
   IMAGE_LOAD_MAX_MS,
@@ -28,6 +31,7 @@ const state = {
   mode: DEFAULT_MODE,
   taskType: DEFAULT_TASK_TYPE,
   imageInput: DEFAULT_IMAGE_INPUT,
+  imgbbExpiration: DEFAULT_IMGBB_EXPIRATION_SEC,
   running: false,
   phase: "idle",
   status: "Idle",
@@ -64,6 +68,8 @@ function publicState() {
     taskTypeLabel: TASK_TYPE_LABELS[state.taskType] || state.taskType,
     imageInput: state.imageInput,
     imageInputLabel: IMAGE_INPUT_LABELS[state.imageInput] || state.imageInput,
+    hasImgbbKey: Boolean(String(IMGBB_API_KEY || "").trim()),
+    imgbbExpiration: state.imgbbExpiration || DEFAULT_IMGBB_EXPIRATION_SEC,
     running: state.running,
     phase: state.phase,
     status: state.status,
@@ -202,7 +208,12 @@ function sleep(ms) {
 }
 
 async function loadPersisted() {
-  const data = await chrome.storage.local.get(["mode", "taskType", "imageInput"]);
+  const data = await chrome.storage.local.get([
+    "mode",
+    "taskType",
+    "imageInput",
+    "imgbbExpiration",
+  ]);
   if (data.mode && Object.values(MODES).includes(data.mode)) {
     state.mode = data.mode;
   }
@@ -211,6 +222,10 @@ async function loadPersisted() {
   }
   if (data.imageInput && Object.values(IMAGE_INPUT).includes(data.imageInput)) {
     state.imageInput = data.imageInput;
+  }
+  const exp = Number(data.imgbbExpiration);
+  if (Number.isFinite(exp) && exp >= 60) {
+    state.imgbbExpiration = Math.floor(exp);
   }
 }
 
@@ -791,38 +806,101 @@ function imageLinkLabel(filename, index, total, refsLen) {
 }
 
 /**
- * Collect https image URLs from extract (no download / no ChatGPT upload).
+ * Upload one captured image to ImgBB; returns a public https URL ChatGPT can fetch.
  */
-function buildImageLinkPayload(extract) {
-  const refs = Array.isArray(extract?.references) ? extract.references : [];
-  const urls = [...refs, extract?.imageA, extract?.imageB];
+async function uploadImageToImgbb({ base64, filename }) {
+  const key = String(IMGBB_API_KEY || "").trim();
+  if (!key) {
+    throw new Error("ImgBB API key missing in shared/constants.js (IMGBB_API_KEY)");
+  }
+  let b64 = String(base64 || "");
+  if (b64.includes(",")) b64 = b64.split(",").pop();
+  if (!b64) throw new Error(`empty image data for ${filename || "image"}`);
+
+  const expiration = Math.max(
+    60,
+    Number(state.imgbbExpiration) || DEFAULT_IMGBB_EXPIRATION_SEC
+  );
+  const qs = new URLSearchParams({
+    key,
+    expiration: String(expiration),
+  });
+  const body = new URLSearchParams();
+  body.set("image", b64);
+  body.set("name", String(filename || "image.png").replace(/[^\w.-]+/g, "_"));
+
+  let lastErr;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    assertRunning();
+    try {
+      const res = await fetch(`${IMGBB_UPLOAD_URL}?${qs.toString()}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        const msg =
+          json?.error?.message ||
+          json?.status_txt ||
+          `HTTP ${res.status}`;
+        throw new Error(msg);
+      }
+      const url =
+        json?.data?.image?.url ||
+        json?.data?.url ||
+        json?.data?.display_url ||
+        "";
+      if (!/^https?:\/\//i.test(url)) {
+        throw new Error("ImgBB response missing public image URL");
+      }
+      return {
+        url,
+        deleteUrl: json?.data?.delete_url || null,
+        size: json?.data?.size,
+      };
+    } catch (err) {
+      lastErr = err;
+      await sleep(400 * attempt);
+    }
+  }
+  throw new Error(
+    `ImgBB upload failed for ${filename || "image"}: ${lastErr?.message || lastErr}`
+  );
+}
+
+/**
+ * Capture page images, rehost each on ImgBB, return labeled public URLs.
+ */
+async function buildRehostedLinkPayload(extract, annotationTabId) {
+  if (!String(IMGBB_API_KEY || "").trim()) {
+    throw new Error("ImgBB API key missing in shared/constants.js (IMGBB_API_KEY)");
+  }
+  const images = await buildImagePayload(extract, annotationTabId);
+  if (!images.length) throw new Error("no images captured to rehost");
+
+  const refsLen = Array.isArray(extract?.references) ? extract.references.length : 0;
   const items = [];
-  for (let i = 0; i < urls.length; i++) {
-    const raw = String(urls[i] || "").trim();
-    const filename =
-      i < refs.length
-        ? `reference-${i + 1}.png`
-        : i === urls.length - 2
-          ? "image-A.png"
-          : "image-B.png";
-    if (!raw) {
-      throw new Error(`missing URL for ${filename}`);
-    }
-    if (!/^https?:\/\//i.test(raw)) {
-      throw new Error(
-        `Links mode needs an http(s) URL for ${filename}, got ${raw.slice(0, 48)}. Switch to Files.`
-      );
-    }
+  for (let i = 0; i < images.length; i++) {
+    assertRunning();
+    const img = images[i];
+    setPhase(
+      "fetch_images",
+      `Rehosting image ${i + 1}/${images.length} on ImgBB…`
+    );
+    log(`Rehosting ${i + 1}/${images.length} → ImgBB (${img.filename})`);
+    const uploaded = await uploadImageToImgbb(img);
     items.push({
-      label: imageLinkLabel(filename, i, urls.length, refs.length),
-      url: raw,
-      filename,
+      label: imageLinkLabel(img.filename, i, images.length, refsLen),
+      url: uploaded.url,
+      filename: img.filename,
+      host: "imgbb",
     });
+    if (i < images.length - 1) await sleep(350);
   }
-  if (items.length < 2) {
-    throw new Error("Links mode needs at least Image A/B (1/2) URLs");
-  }
-  log(`Prepared ${items.length} image links for ChatGPT (no file upload)`);
+  log(
+    `Prepared ${items.length} ImgBB links for ChatGPT (expiry ${Math.round((state.imgbbExpiration || DEFAULT_IMGBB_EXPIRATION_SEC) / 3600)}h)`
+  );
   return items;
 }
 
@@ -1776,8 +1854,8 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
 
   assertRunning();
   if (useLinks) {
-    setPhase("fetch_images", "Collecting image URLs for ChatGPT…");
-    linkItems = buildImageLinkPayload(extract);
+    setPhase("fetch_images", "Capturing + rehosting images on ImgBB…");
+    linkItems = await buildRehostedLinkPayload(extract, annId);
   } else {
     setPhase("fetch_images", "Downloading images for ChatGPT paste…");
     images = await buildImagePayload(extract, annId);
@@ -2453,6 +2531,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             `Image input set to ${IMAGE_INPUT_LABELS[state.imageInput] || state.imageInput}`
           );
           emit();
+        }
+        return publicState();
+      }
+      case MSG.SET_IMGBB_SETTINGS: {
+        if (!state.running) {
+          const exp = Number(payload?.expiration);
+          if (Number.isFinite(exp) && exp >= 60) {
+            state.imgbbExpiration = Math.floor(exp);
+            await chrome.storage.local.set({ imgbbExpiration: state.imgbbExpiration });
+            emit();
+          }
         }
         return publicState();
       }

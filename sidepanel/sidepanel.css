@@ -81,6 +81,58 @@ header,
   gap: 6px;
 }
 
+.imgbb-settings {
+  flex: 0 0 auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.imgbb-settings.hidden {
+  display: none;
+}
+
+.imgbb-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.imgbb-label {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.imgbb-input {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 7px 9px;
+  font: 12px/1.3 var(--font);
+}
+
+.imgbb-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.imgbb-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.imgbb-hint a {
+  color: var(--accent);
+}
+
 .mode {
   display: flex;
   align-items: center;

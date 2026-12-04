@@ -20,7 +20,7 @@ Switch in the side panel (also auto-detected from the open annotation page):
 Side-panel switch (persisted):
 
 - **Files** (default): capture/attach image bytes to ChatGPT (original quality; subject to ChatGPT upload limits).
-- **Links**: paste `Reference N` / `Image 1` / `Image 2` https URLs in order, then the site prompt (no file uploads). Use when ChatGPT blocks further uploads. Requires publicly fetchable http(s) image URLs.
+- **Links (ImgBB)**: capture images → upload to [ImgBB](https://api.imgbb.com/) → paste public `Reference N` / `Image 1` / `Image 2` URLs + prompt into ChatGPT (no ChatGPT file uploads). ImgBB API key is hardcoded in `shared/constants.js`; optional link expiry in the side panel (default 6h).
 
 ## Workflow
 

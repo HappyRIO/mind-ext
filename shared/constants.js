@@ -24,7 +24,7 @@ export const TASK_TYPE_LABELS = {
 /**
  * How images are given to ChatGPT.
  * - files: attach captured image bytes (original quality; hits upload limits)
- * - links: paste https image URLs in order (avoids upload caps)
+ * - links: capture → rehost on ImgBB → paste public https URLs (avoids ChatGPT upload caps)
  */
 export const IMAGE_INPUT = {
   FILES: "files",
@@ -35,8 +35,21 @@ export const DEFAULT_IMAGE_INPUT = IMAGE_INPUT.FILES;
 
 export const IMAGE_INPUT_LABELS = {
   [IMAGE_INPUT.FILES]: "Files",
-  [IMAGE_INPUT.LINKS]: "Links",
+  [IMAGE_INPUT.LINKS]: "Links (ImgBB)",
 };
+
+/** Free ImgBB upload API — https://api.imgbb.com/ */
+export const IMGBB_UPLOAD_URL = "https://api.imgbb.com/1/upload";
+/** Hardcoded ImgBB API key for Links rehost. */
+export const IMGBB_API_KEY = "7cd57ba4c7bd120850dc0d745a7d612b";
+/** Default public link lifetime (6 hours). */
+export const DEFAULT_IMGBB_EXPIRATION_SEC = 6 * 60 * 60;
+export const IMGBB_EXPIRATION_OPTIONS = [
+  { value: 3600, label: "1 hour" },
+  { value: 21600, label: "6 hours" },
+  { value: 86400, label: "24 hours" },
+  { value: 604800, label: "7 days" },
+];
 
 export const MAX_TASKS_PER_HIT = 20;
 
@@ -83,6 +96,7 @@ export const MSG = {
   SET_MODE: "SET_MODE",
   SET_TASK_TYPE: "SET_TASK_TYPE",
   SET_IMAGE_INPUT: "SET_IMAGE_INPUT",
+  SET_IMGBB_SETTINGS: "SET_IMGBB_SETTINGS",
   SET_COMPLETED: "SET_COMPLETED",
   PROBE_STATUS: "PROBE_STATUS",
   START: "START",
