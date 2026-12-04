@@ -15,6 +15,13 @@ Switch in the side panel (also auto-detected from the open annotation page):
 - **Prompt A/B** (`sr_metareranker…`): classic panels `#img-1` / `#img-2` + `selected_image` radios.
 - **SBS response** (`sbs_editing_v3`): workbench with reference thumbs + **Image 1 is better** / **Image 2 is better** (`#pick0` / `#pick1`).
 
+## Image input
+
+Side-panel switch (persisted):
+
+- **Files** (default): capture/attach image bytes to ChatGPT (original quality; subject to ChatGPT upload limits).
+- **Links**: paste `Reference N` / `Image 1` / `Image 2` https URLs in order, then the site prompt (no file uploads). Use when ChatGPT blocks further uploads. Requires publicly fetchable http(s) image URLs.
+
 ## Workflow
 
 1. On **Start**, check page status:
@@ -22,7 +29,7 @@ Switch in the side panel (also auto-detected from the open annotation page):
    - Sync completed count from page when visible, or from the side panel “Already completed” field
 2. Wait for generated images to load (10–30s poll).
 3. Read prompt + reference images + Image A/B (or 1/2) from the annotation page.
-4. Paste into ChatGPT in order: **references → Image A → Image B**, then site prompt text. In **SBS response** mode, the paste ends with the evaluation-only instruction (do not generate/edit images).
+4. Paste into ChatGPT in order: **references → Image A → Image B**, then site prompt text (**Files** = attachments, **Links** = URL lines). In **SBS response** mode, the paste ends with the evaluation-only instruction (do not generate/edit images).
 5. Send chat, parse:
 
 ```text
@@ -46,7 +53,7 @@ Confidence: Low
 3. **Load unpacked** → select this `extension` folder
 4. Open the annotation task page
 5. Open an existing **chatgpt.com** chat tab (composer visible)
-6. Click the extension icon → side panel opens → set **task type** + mode → **Start**
+6. Click the extension icon → side panel opens → set **task type**, **Files/Links**, and mode → **Start**
 
 ## Notes
 

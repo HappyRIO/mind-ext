@@ -21,6 +21,23 @@ export const TASK_TYPE_LABELS = {
   [TASK_TYPES.SBS_EDITING]: "SBS response",
 };
 
+/**
+ * How images are given to ChatGPT.
+ * - files: attach captured image bytes (original quality; hits upload limits)
+ * - links: paste https image URLs in order (avoids upload caps)
+ */
+export const IMAGE_INPUT = {
+  FILES: "files",
+  LINKS: "links",
+};
+
+export const DEFAULT_IMAGE_INPUT = IMAGE_INPUT.FILES;
+
+export const IMAGE_INPUT_LABELS = {
+  [IMAGE_INPUT.FILES]: "Files",
+  [IMAGE_INPUT.LINKS]: "Links",
+};
+
 export const MAX_TASKS_PER_HIT = 20;
 
 export const CONFIDENCE_LEVELS = [
@@ -37,7 +54,10 @@ export const IMAGE_LOAD_MIN_MS = 0;
 export const IMAGE_LOAD_MAX_MS = 10 * 60 * 1000;
 /** Check page/image load status every 10s. */
 export const IMAGE_LOAD_POLL_MS = 10000;
-export const PASTE_GAP_MS = 1200;
+/** Pause between sequential ChatGPT image attaches (upload settle). */
+export const PASTE_GAP_MS = 2200;
+/** Retries per image when ChatGPT does not show a new attachment chip. */
+export const ATTACH_MAX_ATTEMPTS = 3;
 
 /**
  * Compress only when a single tabs.sendMessage would risk Chrome's 64MiB cap.
@@ -62,6 +82,7 @@ export const MSG = {
   GET_STATE: "GET_STATE",
   SET_MODE: "SET_MODE",
   SET_TASK_TYPE: "SET_TASK_TYPE",
+  SET_IMAGE_INPUT: "SET_IMAGE_INPUT",
   SET_COMPLETED: "SET_COMPLETED",
   PROBE_STATUS: "PROBE_STATUS",
   START: "START",

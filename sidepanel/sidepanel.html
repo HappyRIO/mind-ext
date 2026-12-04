@@ -39,10 +39,25 @@
       </label>
     </section>
 
+    <section class="task-types" aria-label="Image input">
+      <label class="mode image-input">
+        <input type="radio" name="imageInput" value="files" />
+        <span>Files</span>
+      </label>
+      <label class="mode image-input">
+        <input type="radio" name="imageInput" value="links" />
+        <span>Links</span>
+      </label>
+    </section>
+
     <section class="status-card">
       <div class="row">
         <span class="label">Task type</span>
         <span id="taskTypeState">—</span>
+      </div>
+      <div class="row">
+        <span class="label">Images</span>
+        <span id="imageInputState">—</span>
       </div>
       <div class="row">
         <span class="label">Page</span>

@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.35";
+  const BUILD = "0.2.38";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -962,19 +962,25 @@
    */
   function earlyAnswerKey(text) {
     if (!text) return null;
+    // Match shared/parse.js: ChatGPT often bolds labels (**Winner:** Image 1).
+    const cleaned = String(text)
+      .replace(/\*{1,3}/g, "")
+      .replace(/_{1,3}/g, " ")
+      .replace(/[：﹕]/g, ":")
+      .replace(/[\u00a0\u202f\u2007\u2009]/g, " ");
     const winner =
-      text.match(/Winner\s*:\s*\**\s*(Tie|Neither)\b/i) ||
-      text.match(/Winner\s*:\s*\**\s*Image\s*([AB12])\b/i) ||
-      text.match(/Winner\s*:\s*\**\s*([AB])\b/i);
+      cleaned.match(/Winner\s*:\s*(Tie|Neither)\b/i) ||
+      cleaned.match(/Winner\s*:\s*Image\s*([AB12])\b/i) ||
+      cleaned.match(/Winner\s*:\s*([AB])\b/i);
     if (!winner) return null;
-    const after = text.slice(winner.index);
+    const after = cleaned.slice(winner.index);
     // Require a terminator after the level so a half-streamed word can't match.
     const conf = after.match(
-      /Confidence\s*:\s*\**\s*(Extra\s+High|Extra\s+Low|High|Medium|Low)\b(?=\s*(?:\(|\*|\n|$|[.;,—-]))/i
+      /Confidence\s*:\s*(Extra\s+High|Extra\s+Low|High|Medium|Low)\b(?=\s*(?:\(|\n|$|[.;,—-]))/i
     );
     if (!conf) return null;
     // "Extra" may still be streaming toward "Extra High"/"Extra Low".
-    if (/Confidence\s*:\s*\**\s*Extra\s*$/i.test(after)) return null;
+    if (/Confidence\s*:\s*Extra\s*$/i.test(after)) return null;
     return `${winner[1].toUpperCase()}|${conf[1].replace(/\s+/g, " ").toLowerCase()}`;
   }
 
@@ -1045,9 +1051,43 @@
 
       if (now > idleDeadline) break;
 
-      if (fresh && text.length > 20) {
+      if (fresh && text.length > 0) {
+        const complete = looksComplete(text);
+        // Tiny stubs ("Sorry…", errors) used to pass the incomplete-stable path
+        // after ~45s (e.g. 25 chars) and then fail parse. Require a real answer
+        // block, or a longer analysis body before accepting without Winner lines.
+        const longEnough = complete ? text.length > 20 : text.length >= 120;
+        if (!longEnough) {
+          if (text === stableText) {
+            if (now - stableSince >= UNEXPECTED_STABLE_MS) {
+              const again = isChatgptBusy();
+              if (again.busy) {
+                idleDeadline = Math.min(hardDeadline, Date.now() + timeoutMs);
+                await sleep(700);
+                continue;
+              }
+              return {
+                ok: false,
+                reason: `ChatGPT reply incomplete (${text.length} chars, no Winner/Confidence)`,
+                text,
+                messageCount: count,
+                waitedMs: Date.now() - start,
+                sawStreaming,
+                sawThinking,
+                lastBusyReason,
+                complete: false,
+              };
+            }
+          } else {
+            stableText = text;
+            stableSince = now;
+          }
+          await sleep(500);
+          continue;
+        }
+
         if (text === stableText) {
-          const needMs = looksComplete(text) ? 2500 : UNEXPECTED_STABLE_MS;
+          const needMs = complete ? 2500 : UNEXPECTED_STABLE_MS;
           if (now - stableSince >= needMs) {
             const again = isChatgptBusy();
             if (again.busy) {
@@ -1063,7 +1103,7 @@
               sawStreaming,
               sawThinking,
               lastBusyReason,
-              complete: looksComplete(text),
+              complete,
             };
           }
         } else {

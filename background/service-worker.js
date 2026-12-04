@@ -4,11 +4,15 @@ import {
   TASK_TYPES,
   DEFAULT_TASK_TYPE,
   TASK_TYPE_LABELS,
+  IMAGE_INPUT,
+  DEFAULT_IMAGE_INPUT,
+  IMAGE_INPUT_LABELS,
   MAX_TASKS_PER_HIT,
   IMAGE_LOAD_MIN_MS,
   IMAGE_LOAD_MAX_MS,
   IMAGE_LOAD_POLL_MS,
   PASTE_GAP_MS,
+  ATTACH_MAX_ATTEMPTS,
   CHATGPT_EVAL_SUFFIX,
   IMAGE_COMPRESS_MAX_EDGE,
   IMAGE_COMPRESS_JPEG_QUALITY,
@@ -23,6 +27,7 @@ import { parseEvaluationReply, isExtraLow, isTie } from "../shared/parse.js";
 const state = {
   mode: DEFAULT_MODE,
   taskType: DEFAULT_TASK_TYPE,
+  imageInput: DEFAULT_IMAGE_INPUT,
   running: false,
   phase: "idle",
   status: "Idle",
@@ -57,6 +62,8 @@ function publicState() {
     mode: state.mode,
     taskType: state.taskType,
     taskTypeLabel: TASK_TYPE_LABELS[state.taskType] || state.taskType,
+    imageInput: state.imageInput,
+    imageInputLabel: IMAGE_INPUT_LABELS[state.imageInput] || state.imageInput,
     running: state.running,
     phase: state.phase,
     status: state.status,
@@ -195,12 +202,15 @@ function sleep(ms) {
 }
 
 async function loadPersisted() {
-  const data = await chrome.storage.local.get(["mode", "taskType"]);
+  const data = await chrome.storage.local.get(["mode", "taskType", "imageInput"]);
   if (data.mode && Object.values(MODES).includes(data.mode)) {
     state.mode = data.mode;
   }
   if (data.taskType && Object.values(TASK_TYPES).includes(data.taskType)) {
     state.taskType = data.taskType;
+  }
+  if (data.imageInput && Object.values(IMAGE_INPUT).includes(data.imageInput)) {
+    state.imageInput = data.imageInput;
   }
 }
 
@@ -762,6 +772,114 @@ async function maybeCompressImageForMessage({ base64, mime, filename }) {
   }
 }
 
+function imageLinkLabel(filename, index, total, refsLen) {
+  const sbs = state.taskType === TASK_TYPES.SBS_EDITING;
+  if (/^reference-/i.test(filename || "")) {
+    const n = Number(String(filename).match(/(\d+)/)?.[1] || index + 1);
+    return `Reference ${n}`;
+  }
+  if (/image-A/i.test(filename || "") || index === refsLen) {
+    return sbs ? "Image 1" : "Image A";
+  }
+  if (/image-B/i.test(filename || "") || index === refsLen + 1) {
+    return sbs ? "Image 2" : "Image B";
+  }
+  if (index < refsLen) return `Reference ${index + 1}`;
+  if (index === total - 2) return sbs ? "Image 1" : "Image A";
+  if (index === total - 1) return sbs ? "Image 2" : "Image B";
+  return `Image ${index + 1}`;
+}
+
+/**
+ * Collect https image URLs from extract (no download / no ChatGPT upload).
+ */
+function buildImageLinkPayload(extract) {
+  const refs = Array.isArray(extract?.references) ? extract.references : [];
+  const urls = [...refs, extract?.imageA, extract?.imageB];
+  const items = [];
+  for (let i = 0; i < urls.length; i++) {
+    const raw = String(urls[i] || "").trim();
+    const filename =
+      i < refs.length
+        ? `reference-${i + 1}.png`
+        : i === urls.length - 2
+          ? "image-A.png"
+          : "image-B.png";
+    if (!raw) {
+      throw new Error(`missing URL for ${filename}`);
+    }
+    if (!/^https?:\/\//i.test(raw)) {
+      throw new Error(
+        `Links mode needs an http(s) URL for ${filename}, got ${raw.slice(0, 48)}. Switch to Files.`
+      );
+    }
+    items.push({
+      label: imageLinkLabel(filename, i, urls.length, refs.length),
+      url: raw,
+      filename,
+    });
+  }
+  if (items.length < 2) {
+    throw new Error("Links mode needs at least Image A/B (1/2) URLs");
+  }
+  log(`Prepared ${items.length} image links for ChatGPT (no file upload)`);
+  return items;
+}
+
+function formatImageLinksPrompt(linkItems, prompt) {
+  const lines = linkItems.map((item) => `${item.label}: ${item.url}`);
+  return `${lines.join("\n")}\n\n${prompt || ""}`.trim();
+}
+
+/**
+ * Clear composer and paste image URLs + prompt as text (no attachments).
+ */
+async function pastePromptAndImageLinks(gptId, prompt, linkItems) {
+  const clear = await sendToTab(
+    gptId,
+    "CHATGPT_CLEAR_COMPOSER",
+    undefined,
+    { retries: 2, timeoutMs: 30000, injectTimeoutMs: 15000 }
+  );
+  if (!clear?.ok) {
+    return { ok: false, reason: clear?.reason || "failed to clear ChatGPT composer" };
+  }
+  if ((clear.attachmentCount || 0) > 0) {
+    return {
+      ok: false,
+      reason: `ChatGPT composer still has ${clear.attachmentCount} leftover attachment(s) after clear`,
+      attachmentCount: clear.attachmentCount,
+    };
+  }
+
+  setPhase("paste", `Pasting ${linkItems.length} image links + prompt into ChatGPT…`);
+  const body = formatImageLinksPrompt(linkItems, prompt);
+  const textResult = await sendToTab(
+    gptId,
+    "CHATGPT_INSERT_TEXT",
+    { prompt: body },
+    { retries: 2, timeoutMs: 60000, injectTimeoutMs: 15000 }
+  );
+  if (!textResult?.ok) {
+    return {
+      ok: false,
+      reason: textResult?.reason || "failed to insert image links + prompt",
+      linkCount: 0,
+      expected: linkItems.length,
+      textLength: textResult?.textLength,
+    };
+  }
+  return {
+    ok: true,
+    method: "links",
+    linkCount: linkItems.length,
+    expected: linkItems.length,
+    attachmentCount: textResult.attachmentCount ?? 0,
+    textLength: textResult.textLength,
+    hasComposer: true,
+  };
+}
+
 async function prepareImagesForPaste(images) {
   const out = [];
   let compressedCount = 0;
@@ -1004,49 +1122,101 @@ async function pastePromptAndImages(gptId, prompt, images) {
     setPhase("paste", `Pasting image ${i + 1}/${images.length} into ChatGPT…`);
     // Final gate: compress this one image only if it alone exceeds the message budget.
     const img = await maybeCompressImageForMessage(images[i]);
-    const beforeSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
-      retries: 1,
-      timeoutMs: 10000,
-      injectTimeoutMs: 8000,
-    }).catch(() => null);
-    const beforeCount = beforeSnap?.attachmentCount ?? i;
+    const expectedAfter = i + 1;
+    let result = null;
 
-    let result = await sendToTab(
-      gptId,
-      "CHATGPT_ATTACH_IMAGE",
-      {
-        base64: img.base64,
-        mime: img.mime || "image/png",
-        filename: img.filename || `img-${i + 1}.png`,
-      },
-      { retries: 1, retryDelayMs: 1000, timeoutMs: 120000, injectTimeoutMs: 15000 }
-    );
+    for (let attempt = 1; attempt <= ATTACH_MAX_ATTEMPTS; attempt++) {
+      assertRunning();
+      const beforeSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
+        retries: 1,
+        timeoutMs: 10000,
+        injectTimeoutMs: 8000,
+      }).catch(() => null);
+      const beforeCount = beforeSnap?.attachmentCount ?? i;
 
-    if (!result?.ok) {
-      log(
-        `Content-script attach failed for image ${i + 1}/${images.length} — trying MAIN-world inject…`,
-        "warn"
-      );
-      try {
-        const midSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
-          retries: 1,
-          timeoutMs: 8000,
-          injectTimeoutMs: 6000,
-        }).catch(() => null);
-        result = await attachImageViaMainWorld(
-          gptId,
-          img,
-          midSnap?.attachmentCount ?? result?.after ?? beforeCount
-        );
-      } catch (err) {
+      // Already have enough chips (prior attempt landed late).
+      if (beforeCount >= expectedAfter) {
         result = {
-          ok: false,
-          reason: `MAIN-world attach error: ${err?.message || err}`,
-          viaInput: result?.viaInput,
-          before: result?.before,
-          after: result?.after,
-          attempts: result?.attempts,
+          ok: true,
+          method: "already-present",
+          before: beforeCount - 1,
+          after: beforeCount,
+          attachmentCount: beforeCount,
+          ms: 0,
         };
+        break;
+      }
+
+      result = await sendToTab(
+        gptId,
+        "CHATGPT_ATTACH_IMAGE",
+        {
+          base64: img.base64,
+          mime: img.mime || "image/png",
+          filename: img.filename || `img-${i + 1}.png`,
+        },
+        { retries: 1, retryDelayMs: 1000, timeoutMs: 90000, injectTimeoutMs: 15000 }
+      );
+
+      if (!result?.ok) {
+        log(
+          `Content-script attach failed for image ${i + 1}/${images.length} (try ${attempt}/${ATTACH_MAX_ATTEMPTS}) — MAIN-world inject…`,
+          "warn"
+        );
+        try {
+          const midSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
+            retries: 1,
+            timeoutMs: 8000,
+            injectTimeoutMs: 6000,
+          }).catch(() => null);
+          result = await attachImageViaMainWorld(
+            gptId,
+            img,
+            midSnap?.attachmentCount ?? result?.after ?? beforeCount
+          );
+        } catch (err) {
+          result = {
+            ok: false,
+            reason: `MAIN-world attach error: ${err?.message || err}`,
+            viaInput: result?.viaInput,
+            before: result?.before,
+            after: result?.after,
+            attempts: result?.attempts,
+          };
+        }
+      }
+
+      // Confirm the chip count actually advanced (avoid false OK / stuck at N).
+      const afterSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
+        retries: 1,
+        timeoutMs: 10000,
+        injectTimeoutMs: 8000,
+      }).catch(() => null);
+      const afterCount = afterSnap?.attachmentCount ?? result?.after ?? beforeCount;
+      if (result?.ok && afterCount >= expectedAfter) {
+        result = { ...result, after: afterCount, attachmentCount: afterCount };
+        break;
+      }
+
+      result = {
+        ok: false,
+        reason:
+          result?.reason ||
+          `attachment count stayed ${afterCount}/${expectedAfter} after attach`,
+        before: beforeCount,
+        after: afterCount,
+        method: result?.method,
+        viaInput: result?.viaInput,
+        attempts: result?.attempts,
+      };
+
+      if (attempt < ATTACH_MAX_ATTEMPTS) {
+        const waitMs = 1800 * attempt;
+        log(
+          `Attach image ${i + 1}/${images.length} not visible yet (have ${afterCount}) — retry in ${Math.round(waitMs / 1000)}s…`,
+          "warn"
+        );
+        await sleep(waitMs);
       }
     }
 
@@ -1077,6 +1247,7 @@ async function pastePromptAndImages(gptId, prompt, images) {
         expected: images.length,
       };
     }
+    // Extra settle so ChatGPT finishes processing before the next file.
     if (i < images.length - 1) await sleep(PASTE_GAP_MS);
   }
 
@@ -1522,16 +1693,17 @@ function assertRunning() {
   if (state.stopRequested) throw new Error("Stopped by user");
 }
 
-async function runOneTask() {
+async function runOneTask({ preserveParseAttempts = false } = {}) {
   assertRunning();
   const annId = state.annotationTabId;
   const gptId = state.chatgptTabId;
 
   // New task: drop the previous task's reply/parse so the panel doesn't show
   // a stale "Winner: …" while this task is still pasting / thinking.
+  // Auto-retry of the same task keeps parseAttempts so we only resend once.
   state.lastReply = null;
   state.lastParse = null;
-  state.parseAttempts = 0;
+  if (!preserveParseAttempts) state.parseAttempts = 0;
   emit();
 
   // Training guard: never extract/paste while a feedback banner or
@@ -1595,12 +1767,21 @@ async function runOneTask() {
     }
   }
   log(
-    `Extracted prompt (${extract.prompt.length} chars), refs=${extract.references.length}, type=${state.taskType}`
+    `Extracted prompt (${extract.prompt.length} chars), refs=${extract.references.length}, type=${state.taskType}, images=${IMAGE_INPUT_LABELS[state.imageInput] || state.imageInput}`
   );
 
+  const useLinks = state.imageInput === IMAGE_INPUT.LINKS;
+  let images = [];
+  let linkItems = [];
+
   assertRunning();
-  setPhase("fetch_images", "Downloading images for ChatGPT paste…");
-  const images = await buildImagePayload(extract, annId);
+  if (useLinks) {
+    setPhase("fetch_images", "Collecting image URLs for ChatGPT…");
+    linkItems = buildImageLinkPayload(extract);
+  } else {
+    setPhase("fetch_images", "Downloading images for ChatGPT paste…");
+    images = await buildImagePayload(extract, annId);
+  }
 
   // Step 1: paste into ChatGPT
   assertRunning();
@@ -1636,22 +1817,41 @@ async function runOneTask() {
   }
 
   assertRunning();
-  setPhase("paste", "Pasting prompt + images into ChatGPT…");
-  await showTabForPhase("paste");
-  // One image per tabs.sendMessage (+ JPEG compress) to stay under the 64MiB cap.
-  const paste = await pastePromptAndImages(
-    gptId,
-    withEvalSuffix(extract.prompt),
-    images
+  setPhase(
+    "paste",
+    useLinks
+      ? "Pasting image links + prompt into ChatGPT…"
+      : "Pasting prompt + images into ChatGPT…"
   );
+  await showTabForPhase("paste");
+
+  const paste = useLinks
+    ? await pastePromptAndImageLinks(
+        gptId,
+        withEvalSuffix(extract.prompt),
+        linkItems
+      )
+    : await pastePromptAndImages(
+        gptId,
+        withEvalSuffix(extract.prompt),
+        images
+      );
   if (!paste?.ok) {
     throw new Error(
       paste?.detail ||
         paste?.reason ||
-        `paste failed (attachments=${paste?.attachmentCount ?? "?"}/${images.length})`
+        (useLinks
+          ? `paste failed (links=${paste?.linkCount ?? "?"}/${linkItems.length})`
+          : `paste failed (attachments=${paste?.attachmentCount ?? "?"}/${images.length})`)
     );
   }
-  if ((paste.attachmentCount ?? 0) !== images.length) {
+  if (useLinks) {
+    if ((paste.linkCount ?? 0) !== linkItems.length) {
+      throw new Error(
+        `paste incomplete: composer has ${paste.linkCount}/${linkItems.length} links — not sending`
+      );
+    }
+  } else if ((paste.attachmentCount ?? 0) !== images.length) {
     throw new Error(
       `paste incomplete: composer has ${paste.attachmentCount}/${images.length} images — not sending`
     );
@@ -1659,19 +1859,26 @@ async function runOneTask() {
   if ((paste.textLength ?? 0) < 10) {
     throw new Error("paste incomplete: prompt text missing in composer — not sending");
   }
-  log(
-    `Pasted into ChatGPT composer (attachments=${paste.attachmentCount}/${images.length}, text=${paste.textLength} chars)`
-  );
-  const perImage = (paste.attached || [])
-    .map((a) => `#${a.index + 1} ${a.method || "?"} ${Math.round((a.ms || 0) / 100) / 10}s`)
-    .join(", ");
-  if (perImage) log(`Paste timing: ${perImage}`);
+  if (useLinks) {
+    log(
+      `Pasted into ChatGPT composer (links=${paste.linkCount}/${linkItems.length}, text=${paste.textLength} chars, no file uploads)`
+    );
+  } else {
+    log(
+      `Pasted into ChatGPT composer (attachments=${paste.attachmentCount}/${images.length}, text=${paste.textLength} chars)`
+    );
+    const perImage = (paste.attached || [])
+      .map((a) => `#${a.index + 1} ${a.method || "?"} ${Math.round((a.ms || 0) / 100) / 10}s`)
+      .join(", ");
+    if (perImage) log(`Paste timing: ${perImage}`);
+  }
 
   if (state.mode === MODES.STEP) {
     setPhase("confirm_paste", "Confirm paste looks correct, then Continue (or Retry).");
     const action = await waitForConfirm("paste", {
       promptPreview: extract.prompt.slice(0, 240),
-      imageCount: images.length,
+      imageCount: useLinks ? linkItems.length : images.length,
+      imageInput: state.imageInput,
     });
     if (action === "retry") {
       log("Retry paste requested");
@@ -1708,6 +1915,20 @@ async function runOneTask() {
     }
   );
   if (!reply?.ok) {
+    const preview = String(reply?.text || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 160);
+    if (preview) log(`Unusable reply preview: ${preview}`, "warn");
+    // Half-auto / auto: one automatic re-paste+send for short/incomplete stubs.
+    if (state.mode !== MODES.STEP && (state.parseAttempts || 0) < 1) {
+      state.parseAttempts = 1;
+      log(
+        `ChatGPT reply unusable (${reply?.reason || "no reply"}) — auto-retry paste+send once…`,
+        "warn"
+      );
+      return runOneTask({ preserveParseAttempts: true });
+    }
     throw new Error(
       `${reply?.reason || "no reply"}` +
         (reply?.sawThinking ? " [saw Thinking]" : "") +
@@ -1727,19 +1948,33 @@ async function runOneTask() {
   );
 
   let parsed = parseEvaluationReply(reply.text);
-  state.parseAttempts = parsed.ok ? 0 : 1;
   state.lastParse = parsed;
 
   if (!parsed.ok) {
+    const preview = String(reply.text || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 180);
     log(`Parse failed: ${parsed.reason}`, "warn");
+    if (preview) log(`Reply preview: ${preview}`, "warn");
+
+    if (state.mode !== MODES.STEP && (state.parseAttempts || 0) < 1) {
+      state.parseAttempts = 1;
+      log("Auto-retrying ChatGPT paste+send after unreadable reply…", "warn");
+      return runOneTask({ preserveParseAttempts: true });
+    }
+
+    state.parseAttempts = (state.parseAttempts || 0) + 1;
     setPhase("confirm_retry_parse", "Could not parse reply. Retry chat or Stop.");
     const action = await waitForConfirm("parse_fail", { reason: parsed.reason, reply: reply.text });
     if (action === "retry") {
+      state.parseAttempts = 0;
       // Re-paste and resend once more automatically after confirm retry
       return runOneTask();
     }
     throw new Error("Stopped after unreadable ChatGPT reply");
   }
+  state.parseAttempts = 0;
 
   const confLabel = parsed.confidenceNote
     ? `${parsed.confidence} (${parsed.confidenceNote})`
@@ -2131,7 +2366,7 @@ async function runLoop() {
     log(`Tabs ready — annotation=${state.annotationTabId}, chatgpt=${state.chatgptTabId}`);
     await prepareSession();
     log(
-      `Started in ${state.mode} / ${TASK_TYPE_LABELS[state.taskType] || state.taskType} at completed ${state.taskIndex}/${maxTasksCap()}`
+      `Started in ${state.mode} / ${TASK_TYPE_LABELS[state.taskType] || state.taskType} / ${IMAGE_INPUT_LABELS[state.imageInput] || state.imageInput} at completed ${state.taskIndex}/${maxTasksCap()}`
     );
 
     while (!state.stopRequested && state.taskIndex < maxTasksCap()) {
@@ -2206,6 +2441,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           state.taskType = payload.taskType;
           await chrome.storage.local.set({ taskType: state.taskType });
           log(`Task type set to ${TASK_TYPE_LABELS[state.taskType] || state.taskType}`);
+          emit();
+        }
+        return publicState();
+      }
+      case MSG.SET_IMAGE_INPUT: {
+        if (!state.running && Object.values(IMAGE_INPUT).includes(payload?.imageInput)) {
+          state.imageInput = payload.imageInput;
+          await chrome.storage.local.set({ imageInput: state.imageInput });
+          log(
+            `Image input set to ${IMAGE_INPUT_LABELS[state.imageInput] || state.imageInput}`
+          );
           emit();
         }
         return publicState();

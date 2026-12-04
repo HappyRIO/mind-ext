@@ -2,8 +2,10 @@ import {
   MSG,
   DEFAULT_MODE,
   DEFAULT_TASK_TYPE,
+  DEFAULT_IMAGE_INPUT,
   TASK_TYPES,
   TASK_TYPE_LABELS,
+  IMAGE_INPUT_LABELS,
 } from "../shared/constants.js";
 
 const $ = (id) => document.getElementById(id);
@@ -23,6 +25,7 @@ const els = {
   btnProbe: $("btnProbe"),
   btnCopyLog: $("btnCopyLog"),
   taskTypeState: $("taskTypeState"),
+  imageInputState: $("imageInputState"),
   pageState: $("pageState"),
   expiredState: $("expiredState"),
   timerState: $("timerState"),
@@ -173,6 +176,11 @@ function render(state) {
     input.disabled = Boolean(state.running);
   });
 
+  document.querySelectorAll('input[name="imageInput"]').forEach((input) => {
+    input.checked = input.value === state.imageInput;
+    input.disabled = Boolean(state.running);
+  });
+
   els.phase.textContent = state.phase || "idle";
   els.tasks.textContent = `${state.taskIndex || 0} / ${state.maxTasks || 20}`;
   els.status.textContent = state.status || "";
@@ -180,6 +188,11 @@ function render(state) {
     state.taskTypeLabel ||
     TASK_TYPE_LABELS[state.taskType] ||
     state.taskType ||
+    "—";
+  els.imageInputState.textContent =
+    state.imageInputLabel ||
+    IMAGE_INPUT_LABELS[state.imageInput] ||
+    state.imageInput ||
     "—";
 
   renderPageStatus(state.pageStatus);
@@ -216,7 +229,10 @@ function render(state) {
     const choiceText =
       detail.choiceLabel || formatChoice(detail.choice, taskType);
     const labels = {
-      paste: "Paste ready in ChatGPT. Confirm to send (or Retry).",
+      paste:
+        state.imageInput === "links"
+          ? "Image links + prompt ready in ChatGPT. Confirm to send (or Retry)."
+          : "Paste ready in ChatGPT. Confirm to send (or Retry).",
       answer: detail.tie
         ? `Tie / ${conf}. Confirm skip & wait expire?`
         : `Answer: ${choiceText} / ${conf}. Confirm?`,
@@ -286,6 +302,14 @@ document.querySelectorAll('input[name="taskType"]').forEach((input) => {
   });
 });
 
+document.querySelectorAll('input[name="imageInput"]').forEach((input) => {
+  input.addEventListener("change", async () => {
+    if (!input.checked) return;
+    const res = await send(MSG.SET_IMAGE_INPUT, { imageInput: input.value });
+    render(res || (await send(MSG.GET_STATE)));
+  });
+});
+
 chrome.runtime.onMessage.addListener((message) => {
   if (message?.type === MSG.STATE_CHANGED) render(message.state);
   if (message?.type === MSG.LOG) {
@@ -301,6 +325,11 @@ send(MSG.GET_STATE)
     if (!state?.taskType) {
       document.querySelector(
         `input[name="taskType"][value="${DEFAULT_TASK_TYPE}"]`
+      ).checked = true;
+    }
+    if (!state?.imageInput) {
+      document.querySelector(
+        `input[name="imageInput"][value="${DEFAULT_IMAGE_INPUT}"]`
       ).checked = true;
     }
     render(state);
