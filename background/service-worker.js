@@ -785,6 +785,199 @@ async function prepareImagesForPaste(images) {
 }
 
 /**
+ * Assign a file onto ChatGPT's hidden input from the page MAIN world so React
+ * sees the same handlers as a real picker. Used when the isolated content
+ * script attach path fails.
+ */
+async function attachImageViaMainWorld(tabId, img, beforeCount) {
+  const filename = img.filename || "image.png";
+  const mime = img.mime || "image/png";
+  const [exec] = await chrome.scripting.executeScript({
+    target: { tabId },
+    world: "MAIN",
+    args: [img.base64, mime, filename],
+    func: (base64, mimeType, fileName) => {
+      try {
+        const binary = atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        const file = new File([bytes], fileName, {
+          type: mimeType,
+          lastModified: Date.now(),
+        });
+
+        const score = (el) => {
+          if (!(el instanceof HTMLInputElement) || el.type !== "file") return -1;
+          const id = (el.id || "").toLowerCase();
+          const testid = (el.getAttribute("data-testid") || "").toLowerCase();
+          const aria = (el.getAttribute("aria-label") || "").toLowerCase();
+          const accept = (el.getAttribute("accept") || "").toLowerCase();
+          let s = 1;
+          if (/upload-files|upload-photos/.test(id)) s += 40;
+          if (/upload|file|photo|attach/.test(testid)) s += 30;
+          if (/attach (photos|files)|add photos|upload/.test(aria)) s += 25;
+          if (accept.includes("image")) s += 20;
+          if (el.multiple) s += 10;
+          if (!accept) s += 8;
+          if (/^_r_|^r:|^:r/.test(id)) s -= 25;
+          if (/camera|avatar|profile|crop/.test(`${id} ${testid} ${aria}`)) s -= 50;
+          return s;
+        };
+
+        const form =
+          document.querySelector("form[data-chatgpt-composer]") ||
+          document.querySelector('form[data-thread-find-composer="true"]') ||
+          document.querySelector("form[data-composer-placement]");
+        const pool = [
+          document.querySelector("#upload-files"),
+          document.querySelector("#upload-photos"),
+          document.querySelector('input[data-testid="upload-files-input"]'),
+          document.querySelector('input[data-testid="upload-photos-input"]'),
+          ...(form ? [...form.querySelectorAll('input[type="file"]')] : []),
+          ...document.querySelectorAll('input[type="file"]'),
+        ].filter(Boolean);
+
+        const ranked = [...new Set(pool)]
+          .map((el) => ({ el, score: score(el) }))
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score);
+        const input = ranked[0]?.el;
+        if (!input) return { ok: false, reason: "no file input in MAIN world" };
+
+        try {
+          input.value = "";
+        } catch {
+          // ignore
+        }
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        let assigned = false;
+        const desc = Object.getOwnPropertyDescriptor(
+          Object.getPrototypeOf(input),
+          "files"
+        );
+        if (desc?.set) {
+          try {
+            desc.set.call(input, dt.files);
+            assigned = true;
+          } catch {
+            assigned = false;
+          }
+        }
+        if (!assigned) {
+          try {
+            Object.defineProperty(input, "files", {
+              configurable: true,
+              get() {
+                return dt.files;
+              },
+            });
+            assigned = true;
+          } catch {
+            assigned = false;
+          }
+        }
+        if (!assigned) return { ok: false, reason: "MAIN world could not assign files" };
+
+        try {
+          input._valueTracker?.setValue?.("");
+        } catch {
+          // ignore
+        }
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+
+        let handler = null;
+        for (let n = input, hops = 0; n && hops < 8; n = n.parentElement, hops++) {
+          const key = Object.keys(n).find((k) => k.startsWith("__reactProps$"));
+          const props = key ? n[key] : null;
+          if (props?.onChange) {
+            handler = props.onChange;
+            break;
+          }
+          if (props?.onInput) {
+            handler = props.onInput;
+            break;
+          }
+        }
+        if (!handler) {
+          const fiberKey = Object.keys(input).find((k) => k.startsWith("__reactFiber$"));
+          let fiber = fiberKey ? input[fiberKey] : null;
+          for (let hops = 0; fiber && hops < 12; fiber = fiber.return, hops++) {
+            const props = fiber.memoizedProps || fiber.pendingProps;
+            if (props?.onChange) {
+              handler = props.onChange;
+              break;
+            }
+            if (props?.onInput) {
+              handler = props.onInput;
+              break;
+            }
+          }
+        }
+        if (handler) {
+          try {
+            handler({
+              target: input,
+              currentTarget: input,
+              bubbles: true,
+              preventDefault() {},
+              stopPropagation() {},
+            });
+          } catch {
+            // ignore
+          }
+        }
+
+        return {
+          ok: true,
+          method: "main-world",
+          inputId: input.id || null,
+          score: ranked[0]?.score,
+          hadHandler: Boolean(handler),
+        };
+      } catch (err) {
+        return { ok: false, reason: String(err?.message || err) };
+      }
+    },
+  });
+
+  const injected = exec?.result;
+  if (!injected?.ok) {
+    return {
+      ok: false,
+      reason: injected?.reason || "MAIN-world attach inject failed",
+      method: "main-world",
+    };
+  }
+
+  const waited = await sendToTab(
+    tabId,
+    "CHATGPT_WAIT_ATTACHMENT",
+    { before: beforeCount, filename, timeoutMs: 30000 },
+    { retries: 1, timeoutMs: 35000, injectTimeoutMs: 10000 }
+  );
+  if (!waited?.ok) {
+    return {
+      ok: false,
+      reason: "MAIN-world assign did not show a new attachment",
+      method: "main-world",
+      injected,
+      before: beforeCount,
+      after: waited?.attachmentCount ?? waited?.after,
+    };
+  }
+  return {
+    ok: true,
+    method: "main-world",
+    injected,
+    before: beforeCount,
+    after: waited.attachmentCount ?? waited.after,
+    attachmentCount: waited.attachmentCount,
+  };
+}
+
+/**
  * Paste images one-at-a-time so no single tabs.sendMessage carries the full set.
  */
 async function pastePromptAndImages(gptId, prompt, images) {
@@ -797,6 +990,13 @@ async function pastePromptAndImages(gptId, prompt, images) {
   if (!clear?.ok) {
     return { ok: false, reason: clear?.reason || "failed to clear ChatGPT composer" };
   }
+  if ((clear.attachmentCount || 0) > 0) {
+    return {
+      ok: false,
+      reason: `ChatGPT composer still has ${clear.attachmentCount} leftover attachment(s) after clear`,
+      attachmentCount: clear.attachmentCount,
+    };
+  }
 
   const attached = [];
   for (let i = 0; i < images.length; i++) {
@@ -804,7 +1004,14 @@ async function pastePromptAndImages(gptId, prompt, images) {
     setPhase("paste", `Pasting image ${i + 1}/${images.length} into ChatGPT…`);
     // Final gate: compress this one image only if it alone exceeds the message budget.
     const img = await maybeCompressImageForMessage(images[i]);
-    const result = await sendToTab(
+    const beforeSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
+      retries: 1,
+      timeoutMs: 10000,
+      injectTimeoutMs: 8000,
+    }).catch(() => null);
+    const beforeCount = beforeSnap?.attachmentCount ?? i;
+
+    let result = await sendToTab(
       gptId,
       "CHATGPT_ATTACH_IMAGE",
       {
@@ -812,19 +1019,51 @@ async function pastePromptAndImages(gptId, prompt, images) {
         mime: img.mime || "image/png",
         filename: img.filename || `img-${i + 1}.png`,
       },
-      { retries: 2, retryDelayMs: 1000, timeoutMs: 120000, injectTimeoutMs: 15000 }
+      { retries: 1, retryDelayMs: 1000, timeoutMs: 120000, injectTimeoutMs: 15000 }
     );
+
+    if (!result?.ok) {
+      log(
+        `Content-script attach failed for image ${i + 1}/${images.length} — trying MAIN-world inject…`,
+        "warn"
+      );
+      try {
+        const midSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
+          retries: 1,
+          timeoutMs: 8000,
+          injectTimeoutMs: 6000,
+        }).catch(() => null);
+        result = await attachImageViaMainWorld(
+          gptId,
+          img,
+          midSnap?.attachmentCount ?? result?.after ?? beforeCount
+        );
+      } catch (err) {
+        result = {
+          ok: false,
+          reason: `MAIN-world attach error: ${err?.message || err}`,
+          viaInput: result?.viaInput,
+          before: result?.before,
+          after: result?.after,
+          attempts: result?.attempts,
+        };
+      }
+    }
+
     attached.push({ index: i, ...(result || {}) });
     if (!result?.ok) {
       const detail = [
         result?.reason || `failed attaching image ${i + 1}`,
         result?.viaInput?.reason ? `viaInput=${result.viaInput.reason}` : null,
-        result?.viaInput?.inputId ? `input=#${result.viaInput.inputId}` : null,
+        result?.viaInput?.inputId || result?.inputId
+          ? `input=#${result?.viaInput?.inputId || result?.inputId}`
+          : null,
         typeof result?.before === "number" ? `before=${result.before}` : null,
         typeof result?.after === "number" ? `after=${result.after}` : null,
         result?.attempts?.length
           ? `attempts=${result.attempts.map((a) => a.method).join("|")}`
           : null,
+        result?.method ? `method=${result.method}` : null,
       ]
         .filter(Boolean)
         .join("; ");
@@ -1412,9 +1651,9 @@ async function runOneTask() {
         `paste failed (attachments=${paste?.attachmentCount ?? "?"}/${images.length})`
     );
   }
-  if ((paste.attachmentCount ?? 0) < images.length) {
+  if ((paste.attachmentCount ?? 0) !== images.length) {
     throw new Error(
-      `paste incomplete: only ${paste.attachmentCount}/${images.length} images in composer — not sending`
+      `paste incomplete: composer has ${paste.attachmentCount}/${images.length} images — not sending`
     );
   }
   if ((paste.textLength ?? 0) < 10) {

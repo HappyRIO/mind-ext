@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.34";
+  const BUILD = "0.2.35";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -54,38 +54,62 @@
     if (el.multiple) score += 10;
     // Prefer open-ended file inputs (current ChatGPT #upload-files) over camera-only.
     if (!accept) score += 8;
+    // React auto-ids (#_r_329_) are often ephemeral menu pickers — deprioritize.
+    if (/^_r_|^r:|^:r/.test(id)) score -= 25;
     if (/camera|avatar|profile|crop/.test(`${id} ${testid} ${aria}`)) score -= 50;
     return score;
   }
 
-  function findImageFileInput() {
+  function listFileInputCandidates() {
     const form = findComposerForm();
-    const scopes = [];
-    if (form) scopes.push(form);
-    scopes.push(document);
-
+    const seen = new Set();
     const ranked = [];
-    for (const scope of scopes) {
-      for (const el of scope.querySelectorAll('input[type="file"]')) {
-        const score = scoreFileInput(el);
-        if (score > 0) ranked.push({ el, score, inForm: scope === form });
-      }
-      // Prefer matches inside the composer form; stop once we have a strong one.
-      if (form && ranked.some((r) => r.inForm && r.score >= 20)) break;
-    }
+
+    const push = (el, inForm) => {
+      if (!el || seen.has(el)) return;
+      const score = scoreFileInput(el);
+      if (score <= 0) return;
+      seen.add(el);
+      ranked.push({ el, score, inForm: Boolean(inForm) });
+    };
 
     // Explicit known ids / testids first (ChatGPT 2026 renames).
-    const byKnown =
-      document.querySelector("#upload-files") ||
-      document.querySelector("#upload-photos") ||
-      document.querySelector('input[data-testid="upload-files-input"]') ||
-      document.querySelector('input[data-testid="upload-photos-input"]') ||
-      document.querySelector('input[data-testid*="upload-file" i]') ||
-      document.querySelector('input[data-testid*="upload-photo" i]');
-    if (byKnown && scoreFileInput(byKnown) > 0) return byKnown;
+    for (const sel of [
+      "#upload-files",
+      "#upload-photos",
+      'input[data-testid="upload-files-input"]',
+      'input[data-testid="upload-photos-input"]',
+      'input[data-testid*="upload-file" i]',
+      'input[data-testid*="upload-photo" i]',
+    ]) {
+      push(document.querySelector(sel), Boolean(form && form.contains(document.querySelector(sel))));
+    }
 
-    ranked.sort((a, b) => b.score - a.score || (b.inForm ? 1 : 0) - (a.inForm ? 1 : 0));
-    return ranked[0]?.el || null;
+    if (form) {
+      for (const el of form.querySelectorAll('input[type="file"]')) push(el, true);
+    }
+    for (const el of document.querySelectorAll('input[type="file"]')) push(el, form?.contains(el));
+
+    ranked.sort(
+      (a, b) => b.score - a.score || (b.inForm ? 1 : 0) - (a.inForm ? 1 : 0)
+    );
+    return ranked;
+  }
+
+  function findImageFileInput() {
+    return listFileInputCandidates()[0]?.el || null;
+  }
+
+  function describeFileInput(input) {
+    if (!input) return null;
+    return {
+      id: input.id || null,
+      testId: input.getAttribute("data-testid"),
+      accept: input.getAttribute("accept"),
+      multiple: input.multiple,
+      aria: input.getAttribute("aria-label"),
+      score: scoreFileInput(input),
+    };
   }
 
   function isLikelyAttachmentImage(img) {
@@ -165,14 +189,27 @@
 
   function isUploadInFlight() {
     const scope = findComposerForm() || document;
+    // Do NOT match the persistent "upload" attach button testid — that caused
+    // uploads to look in-flight forever and timed out even when chips appeared.
     const nodes = [
       ...scope.querySelectorAll(
-        '[aria-busy="true"], [data-state="loading"], [data-state="uploading"], [data-state="pending"], [data-testid*="upload" i], [data-testid*="progress" i]'
+        '[aria-busy="true"], [data-state="loading"], [data-state="uploading"], [data-state="pending"], [data-testid*="progress" i], [data-testid*="attachment-progress" i]'
       ),
     ];
-    if (nodes.some((n) => n instanceof HTMLElement && n.offsetParent !== null)) return true;
-    const text = (scope.innerText || "").toLowerCase();
-    return /\buploading\b|\bprocessing\b/.test(text.slice(0, 4000));
+    if (
+      nodes.some((n) => {
+        if (!(n instanceof HTMLElement)) return false;
+        if (n.offsetParent === null && getComputedStyle(n).display === "none") return false;
+        return true;
+      })
+    ) {
+      return true;
+    }
+    const dedicated =
+      scope.querySelector?.("[data-composer-attachments]") ||
+      scope.querySelector?.("[data-visible-attachments]");
+    const text = ((dedicated || scope).innerText || "").toLowerCase().slice(0, 2000);
+    return /\buploading\b|\bprocessing\b/.test(text);
   }
 
   function reactProps(node) {
@@ -181,14 +218,29 @@
     return key ? node[key] : null;
   }
 
-  function hasReactUploadHandler(input) {
-    for (let n = input, hops = 0; n && hops < 6; n = n.parentElement, hops++) {
+  function reactFiber(node) {
+    if (!node) return null;
+    const key = Object.keys(node).find((k) => k.startsWith("__reactFiber$"));
+    return key ? node[key] : null;
+  }
+
+  function findReactChangeHandler(input) {
+    for (let n = input, hops = 0; n && hops < 8; n = n.parentElement, hops++) {
       const props = reactProps(n);
-      if (props && (typeof props.onChange === "function" || typeof props.onInput === "function")) {
-        return true;
-      }
+      if (props && typeof props.onChange === "function") return props.onChange;
+      if (props && typeof props.onInput === "function") return props.onInput;
     }
-    return false;
+    let fiber = reactFiber(input);
+    for (let hops = 0; fiber && hops < 12; fiber = fiber.return, hops++) {
+      const props = fiber.memoizedProps || fiber.pendingProps;
+      if (props && typeof props.onChange === "function") return props.onChange;
+      if (props && typeof props.onInput === "function") return props.onInput;
+    }
+    return null;
+  }
+
+  function hasReactUploadHandler(input) {
+    return Boolean(findReactChangeHandler(input));
   }
 
   async function waitForUploadHandler(input, timeoutMs = 8000) {
@@ -203,6 +255,12 @@
   function assignFilesToInput(input, files) {
     const dt = new DataTransfer();
     for (const f of files) dt.items.add(f);
+
+    try {
+      input.value = "";
+    } catch {
+      // ignore
+    }
 
     let assigned = false;
     const proto = Object.getPrototypeOf(input);
@@ -238,23 +296,38 @@
     }
     if (!assigned) return { ok: false, reason: "unable to assign FileList to input" };
 
+    // React value trackers sometimes ignore the first change unless cleared.
+    try {
+      const tracker = input._valueTracker;
+      if (tracker && typeof tracker.setValue === "function") tracker.setValue("");
+    } catch {
+      // ignore
+    }
+
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.dispatchEvent(new Event("change", { bubbles: true }));
 
-    // Call React's wired handler directly when the synthetic change is ignored.
-    for (let n = input, hops = 0; n && hops < 6; n = n.parentElement, hops++) {
-      const props = reactProps(n);
-      if (!props) continue;
-      const fakeEvent = { target: input, currentTarget: input, bubbles: true, defaultPrevented: false };
+    const handler = findReactChangeHandler(input);
+    if (handler) {
+      const fakeEvent = {
+        target: input,
+        currentTarget: input,
+        bubbles: true,
+        defaultPrevented: false,
+        isTrusted: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        stopPropagation() {},
+        nativeEvent: { target: input, isTrusted: false },
+      };
       try {
-        if (typeof props.onChange === "function") props.onChange(fakeEvent);
-        if (typeof props.onInput === "function") props.onInput(fakeEvent);
+        handler(fakeEvent);
       } catch {
         // ignore handler errors
       }
-      break;
     }
-    return { ok: true, fileCount: dt.files.length };
+    return { ok: true, fileCount: dt.files.length, hadHandler: Boolean(handler) };
   }
 
   function findSendButton() {
@@ -357,26 +430,26 @@
   }
 
   async function attachImageViaFileInput(file) {
-    let input = findImageFileInput();
-    if (!input) {
-      // Some shells only mount the picker after opening the attach menu.
+    let candidates = listFileInputCandidates();
+    if (!candidates.length) {
+      // Last resort: open attach menu only when NO file input exists yet.
       const form = findComposerForm() || document;
       const openBtn = [...form.querySelectorAll("button")].find((b) =>
-        /add files|attach|upload|photos/i.test(
+        /add files and more|attach files|upload files|add photos/i.test(
           `${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`
         )
       );
       if (openBtn) {
         try {
           openBtn.click();
-          await sleep(400);
+          await sleep(500);
         } catch {
           // ignore
         }
-        input = findImageFileInput();
+        candidates = listFileInputCandidates();
       }
     }
-    if (!input) {
+    if (!candidates.length) {
       return {
         ok: false,
         reason: "no file input",
@@ -388,23 +461,44 @@
     }
 
     const before = attachmentCount();
-    await waitForUploadHandler(input, 8000);
-    const assigned = assignFilesToInput(input, [file]);
-    if (!assigned.ok) return { ...assigned, before, after: attachmentCount() };
+    const tried = [];
 
-    const waited = await waitForNewAttachment(before, file.name, 45000);
-    if (waited.ok) return { ok: true, method: "file-input", ...waited };
+    // Try strongest inputs first; ephemeral #_r_* pickers are scored lower.
+    for (const { el: input, score } of candidates.slice(0, 4)) {
+      await waitForUploadHandler(input, 4000);
+      const assigned = assignFilesToInput(input, [file]);
+      const attempt = {
+        ...describeFileInput(input),
+        score,
+        assigned: assigned.ok,
+        hadHandler: assigned.hadHandler,
+      };
+      if (!assigned.ok) {
+        tried.push({ ...attempt, reason: assigned.reason });
+        continue;
+      }
+      // First candidate gets a longer upload window; later ones fail faster.
+      const timeoutMs = tried.length === 0 ? 25000 : 10000;
+      const waited = await waitForNewAttachment(before, file.name, timeoutMs);
+      tried.push({ ...attempt, ...waited });
+      if (waited.ok) {
+        return { ok: true, method: "file-input", input: describeFileInput(input), ...waited };
+      }
+    }
 
     // Do NOT claim success without a visible attachment — that caused ChatGPT
     // to "run" later with missing images/prompt from the annotation page.
+    const last = tried[tried.length - 1] || {};
     return {
       ok: false,
       reason: "file-input did not show a new attachment",
-      inputId: input.id || null,
-      inputTestId: input.getAttribute("data-testid"),
-      accept: input.getAttribute("accept"),
-      reactReady: hasReactUploadHandler(input),
-      ...waited,
+      inputId: last.id || null,
+      inputTestId: last.testId || null,
+      accept: last.accept || null,
+      reactReady: Boolean(last.hadHandler),
+      before,
+      after: attachmentCount(),
+      tried,
     };
   }
 
@@ -590,12 +684,58 @@
     return { ok: current.length > 0 || Boolean(text), length: current.length };
   }
 
+  function findAttachmentRemoveButtons() {
+    const form = findComposerForm() || document;
+    const dedicated =
+      document.querySelector("[data-composer-attachments]") ||
+      form.querySelector?.("[data-composer-attachments]") ||
+      form.querySelector?.("[data-visible-attachments]") ||
+      document.querySelector("[data-visible-attachments]");
+    const scope = dedicated || form;
+    return [...scope.querySelectorAll("button")].filter((b) => {
+      const label = `${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`.trim();
+      if (!/remove|delete|dismiss/i.test(label)) return false;
+      // Avoid killing unrelated composer controls.
+      if (/stop|dictat|microphone|voice|send|share/i.test(label)) return false;
+      return b.offsetParent !== null || getComputedStyle(b).display !== "none";
+    });
+  }
+
+  async function clearAttachments() {
+    const start = Date.now();
+    let clicks = 0;
+    while (attachmentCount() > 0 && Date.now() - start < 12000) {
+      const buttons = findAttachmentRemoveButtons();
+      if (!buttons.length) break;
+      try {
+        buttons[0].click();
+        clicks += 1;
+      } catch {
+        break;
+      }
+      await sleep(280);
+    }
+    for (const input of document.querySelectorAll('input[type="file"]')) {
+      try {
+        input.value = "";
+      } catch {
+        // ignore
+      }
+    }
+    return {
+      ok: attachmentCount() === 0,
+      remaining: attachmentCount(),
+      clicks,
+    };
+  }
+
   async function clearComposer() {
+    const attachments = await clearAttachments();
     const composer = await focusComposer();
     if (composer.tagName === "TEXTAREA" || composer.tagName === "INPUT") {
       composer.value = "";
       composer.dispatchEvent(new Event("input", { bubbles: true }));
-      return { ok: true };
+      return { ok: attachments.ok, attachments };
     }
     composer.focus();
     const sel = window.getSelection();
@@ -609,7 +749,16 @@
       composer.textContent = "";
       composer.dispatchEvent(new InputEvent("input", { bubbles: true }));
     }
-    return { ok: true };
+    // Second pass in case remove buttons re-rendered after text clear.
+    const again = await clearAttachments();
+    return {
+      ok: again.ok,
+      attachments: {
+        clicks: (attachments.clicks || 0) + (again.clicks || 0),
+        remaining: again.remaining,
+      },
+      ...composerSnapshot(),
+    };
   }
 
   function composerSnapshot() {
@@ -1077,8 +1226,29 @@
               busy,
             };
           }
-          await clearComposer();
-          return { ok: true, ...composerSnapshot() };
+          const cleared = await clearComposer();
+          const snap = composerSnapshot();
+          if ((snap.attachmentCount || 0) > 0) {
+            return {
+              ok: false,
+              reason: `could not clear ${snap.attachmentCount} leftover attachment(s) from ChatGPT composer`,
+              ...cleared,
+              ...snap,
+            };
+          }
+          return { ok: true, ...cleared, ...snap };
+        }
+        case "CHATGPT_WAIT_ATTACHMENT": {
+          const before = payload?.before ?? attachmentCount();
+          const filename = payload?.filename || "";
+          const timeoutMs = payload?.timeoutMs ?? 30000;
+          const waited = await waitForNewAttachment(before, filename, timeoutMs);
+          return {
+            ...waited,
+            ok: Boolean(waited.ok),
+            attachmentCount: attachmentCount(),
+            ...composerSnapshot(),
+          };
         }
         case "CHATGPT_ATTACH_IMAGE": {
           if (!findComposer()) {
