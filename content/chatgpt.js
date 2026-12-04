@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.32";
+  const BUILD = "0.2.34";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -14,7 +14,9 @@
     return (
       document.querySelector("form[data-chatgpt-composer]") ||
       document.querySelector('form[data-thread-find-composer="true"]') ||
-      document.querySelector("form[data-composer-placement]")
+      document.querySelector("form[data-composer-placement]") ||
+      // Logged-out / alternate shells still expose a conversation form.
+      document.querySelector('form[action*="conversation"]')
     );
   }
 
@@ -22,7 +24,7 @@
     const form = findComposerForm();
     const scoped = form
       ? form.querySelector(
-          '.ProseMirror[data-composer-markdown], [data-composer-input] [contenteditable="true"], [data-composer-markdown]'
+          '.ProseMirror[data-composer-markdown], [data-composer-input] [contenteditable="true"], [data-composer-markdown], [contenteditable="true"][role="textbox"]'
         )
       : null;
 
@@ -32,39 +34,227 @@
       document.querySelector('[data-composer-input] [contenteditable="true"]') ||
       document.querySelector("#prompt-textarea") ||
       document.querySelector('[data-testid="prompt-textarea"]') ||
-      document.querySelector('div.ProseMirror[contenteditable="true"][data-composer-markdown]')
+      document.querySelector('div.ProseMirror[contenteditable="true"][data-composer-markdown]') ||
+      document.querySelector('div.ProseMirror[contenteditable="true"][role="textbox"]') ||
+      document.querySelector('[contenteditable="true"][role="textbox"]')
     );
   }
 
+  function scoreFileInput(el) {
+    if (!(el instanceof HTMLInputElement) || el.type !== "file") return -1;
+    const id = (el.id || "").toLowerCase();
+    const testid = (el.getAttribute("data-testid") || "").toLowerCase();
+    const aria = (el.getAttribute("aria-label") || "").toLowerCase();
+    const accept = (el.getAttribute("accept") || "").toLowerCase();
+    let score = 1;
+    if (/upload-files|upload-photos|upload_files|upload_photos/.test(id)) score += 40;
+    if (/upload|file|photo|attach/.test(testid)) score += 30;
+    if (/attach (photos|files)|add photos|upload/.test(aria)) score += 25;
+    if (accept.includes("image")) score += 20;
+    if (el.multiple) score += 10;
+    // Prefer open-ended file inputs (current ChatGPT #upload-files) over camera-only.
+    if (!accept) score += 8;
+    if (/camera|avatar|profile|crop/.test(`${id} ${testid} ${aria}`)) score -= 50;
+    return score;
+  }
+
   function findImageFileInput() {
-    const form = findComposerForm() || document;
-    const inputs = [...form.querySelectorAll('input[type="file"]')];
-    const preferred =
-      inputs.find((el) => /attach photos/i.test(el.getAttribute("aria-label") || "")) ||
-      inputs.find((el) => (el.getAttribute("accept") || "").includes("image") && el.multiple) ||
-      inputs.find((el) => (el.getAttribute("accept") || "").includes("image")) ||
-      inputs.find((el) => /attach files/i.test(el.getAttribute("aria-label") || ""));
-    return preferred || null;
+    const form = findComposerForm();
+    const scopes = [];
+    if (form) scopes.push(form);
+    scopes.push(document);
+
+    const ranked = [];
+    for (const scope of scopes) {
+      for (const el of scope.querySelectorAll('input[type="file"]')) {
+        const score = scoreFileInput(el);
+        if (score > 0) ranked.push({ el, score, inForm: scope === form });
+      }
+      // Prefer matches inside the composer form; stop once we have a strong one.
+      if (form && ranked.some((r) => r.inForm && r.score >= 20)) break;
+    }
+
+    // Explicit known ids / testids first (ChatGPT 2026 renames).
+    const byKnown =
+      document.querySelector("#upload-files") ||
+      document.querySelector("#upload-photos") ||
+      document.querySelector('input[data-testid="upload-files-input"]') ||
+      document.querySelector('input[data-testid="upload-photos-input"]') ||
+      document.querySelector('input[data-testid*="upload-file" i]') ||
+      document.querySelector('input[data-testid*="upload-photo" i]');
+    if (byKnown && scoreFileInput(byKnown) > 0) return byKnown;
+
+    ranked.sort((a, b) => b.score - a.score || (b.inForm ? 1 : 0) - (a.inForm ? 1 : 0));
+    return ranked[0]?.el || null;
+  }
+
+  function isLikelyAttachmentImage(img) {
+    const alt = `${img.getAttribute("alt") || ""} ${img.getAttribute("aria-label") || ""}`;
+    const src = img.currentSrc || img.src || "";
+    // Attachment previews are usually blob:/data: or named files, not UI icons.
+    return (
+      /blob:|data:image/i.test(src) ||
+      /\.(png|jpe?g|gif|webp|bmp)(\?|$)/i.test(src) ||
+      /\.(png|jpe?g|gif|webp)/i.test(alt)
+    );
+  }
+
+  function countRemoveButtons(root) {
+    return [...root.querySelectorAll("button")].filter((b) =>
+      /remove|delete|dismiss/i.test(
+        `${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`
+      )
+    ).length;
   }
 
   function attachmentCount() {
-    const area =
+    const form = findComposerForm();
+    const dedicated =
       document.querySelector("[data-composer-attachments]") ||
-      findComposerForm()?.querySelector("[data-composer-attachments]");
-    if (!area) return 0;
-    const visibleParent = area.closest("[data-visible-attachments]") || area;
-    const hasVisibleAttr = area.hasAttribute("data-visible-attachments") ||
-      visibleParent?.hasAttribute?.("data-visible-attachments");
-    // Each tile has an <img> AND a remove button: take the max per kind, never the sum.
-    const counts = [
-      area.querySelectorAll("img").length,
-      area.querySelectorAll("button[aria-label*='remove' i]").length,
-      area.querySelectorAll("[data-attachment]").length,
-      area.querySelectorAll("[data-testid*='attachment' i]").length,
+      form?.querySelector("[data-composer-attachments]") ||
+      form?.querySelector("[data-visible-attachments]") ||
+      document.querySelector("[data-visible-attachments]");
+
+    if (dedicated) {
+      const visibleParent = dedicated.closest?.("[data-visible-attachments]") || dedicated;
+      const hasVisibleAttr =
+        dedicated.hasAttribute?.("data-visible-attachments") ||
+        visibleParent?.hasAttribute?.("data-visible-attachments");
+      // Each tile has an <img> AND a remove button: take the max per kind, never the sum.
+      const counts = [
+        [...dedicated.querySelectorAll("img")].filter(isLikelyAttachmentImage).length,
+        dedicated.querySelectorAll("img").length,
+        countRemoveButtons(dedicated),
+        dedicated.querySelectorAll("[data-attachment]").length,
+        dedicated.querySelectorAll("[data-testid*='attachment' i]").length,
+      ];
+      const best = Math.max(0, ...counts);
+      if (best) return best;
+      return hasVisibleAttr ? Math.max(1, dedicated.children?.length || 0) : 0;
+    }
+
+    // Fallback when ChatGPT drops data-composer-attachments: count staged media in form.
+    if (!form) return 0;
+    const stagedImgs = [...form.querySelectorAll("img")].filter(isLikelyAttachmentImage);
+    const removeBtns = countRemoveButtons(form);
+    const namedGroups = [...form.querySelectorAll('[role="group"]')].filter((g) => {
+      const label = `${g.getAttribute("aria-label") || ""} ${g.textContent || ""}`;
+      return /\.(png|jpe?g|gif|webp)/i.test(label) || /image|photo|file|attachment/i.test(label);
+    });
+    return Math.max(stagedImgs.length, removeBtns, namedGroups.length);
+  }
+
+  function attachmentMentionsFilename(filename) {
+    if (!filename) return false;
+    const name = String(filename).toLowerCase();
+    const stem = name.replace(/\.[^.]+$/, "");
+    const form = findComposerForm() || document.body;
+    const hay = `${form.innerText || ""} ${form.getAttribute?.("aria-label") || ""}`.toLowerCase();
+    if (hay.includes(name)) return true;
+    if (stem.length >= 4 && hay.includes(stem)) return true;
+    for (const img of form.querySelectorAll("img")) {
+      const alt = `${img.getAttribute("alt") || ""} ${img.getAttribute("aria-label") || ""}`.toLowerCase();
+      if (alt.includes(name) || (stem.length >= 4 && alt.includes(stem))) return true;
+    }
+    for (const el of form.querySelectorAll("[aria-label], [title]")) {
+      const t = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("title") || ""}`.toLowerCase();
+      if (t.includes(name) || (stem.length >= 4 && t.includes(stem))) return true;
+    }
+    return false;
+  }
+
+  function isUploadInFlight() {
+    const scope = findComposerForm() || document;
+    const nodes = [
+      ...scope.querySelectorAll(
+        '[aria-busy="true"], [data-state="loading"], [data-state="uploading"], [data-state="pending"], [data-testid*="upload" i], [data-testid*="progress" i]'
+      ),
     ];
-    const best = Math.max(...counts);
-    if (best) return best;
-    return hasVisibleAttr ? Math.max(1, area.children.length) : area.children.length;
+    if (nodes.some((n) => n instanceof HTMLElement && n.offsetParent !== null)) return true;
+    const text = (scope.innerText || "").toLowerCase();
+    return /\buploading\b|\bprocessing\b/.test(text.slice(0, 4000));
+  }
+
+  function reactProps(node) {
+    if (!node) return null;
+    const key = Object.keys(node).find((k) => k.startsWith("__reactProps$"));
+    return key ? node[key] : null;
+  }
+
+  function hasReactUploadHandler(input) {
+    for (let n = input, hops = 0; n && hops < 6; n = n.parentElement, hops++) {
+      const props = reactProps(n);
+      if (props && (typeof props.onChange === "function" || typeof props.onInput === "function")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function waitForUploadHandler(input, timeoutMs = 8000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (hasReactUploadHandler(input)) return true;
+      await sleep(150);
+    }
+    return hasReactUploadHandler(input);
+  }
+
+  function assignFilesToInput(input, files) {
+    const dt = new DataTransfer();
+    for (const f of files) dt.items.add(f);
+
+    let assigned = false;
+    const proto = Object.getPrototypeOf(input);
+    const descriptor = proto ? Object.getOwnPropertyDescriptor(proto, "files") : null;
+    if (descriptor?.set) {
+      try {
+        descriptor.set.call(input, dt.files);
+        assigned = true;
+      } catch {
+        assigned = false;
+      }
+    }
+    if (!assigned) {
+      try {
+        Object.defineProperty(input, "files", {
+          configurable: true,
+          get() {
+            return dt.files;
+          },
+        });
+        assigned = true;
+      } catch {
+        assigned = false;
+      }
+    }
+    if (!assigned) {
+      try {
+        input.files = dt.files;
+        assigned = true;
+      } catch {
+        assigned = false;
+      }
+    }
+    if (!assigned) return { ok: false, reason: "unable to assign FileList to input" };
+
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+
+    // Call React's wired handler directly when the synthetic change is ignored.
+    for (let n = input, hops = 0; n && hops < 6; n = n.parentElement, hops++) {
+      const props = reactProps(n);
+      if (!props) continue;
+      const fakeEvent = { target: input, currentTarget: input, bubbles: true, defaultPrevented: false };
+      try {
+        if (typeof props.onChange === "function") props.onChange(fakeEvent);
+        if (typeof props.onInput === "function") props.onInput(fakeEvent);
+      } catch {
+        // ignore handler errors
+      }
+      break;
+    }
+    return { ok: true, fileCount: dt.files.length };
   }
 
   function findSendButton() {
@@ -137,89 +327,182 @@
     return el;
   }
 
-  async function attachImageViaFileInput(file) {
-    const input = findImageFileInput();
-    if (!input) return { ok: false, reason: "no file input" };
-
-    const before = attachmentCount();
-    const dt = new DataTransfer();
-    // Keep previously staged files if the input still holds them
-    try {
-      for (const existing of input.files || []) dt.items.add(existing);
-    } catch {
-      // ignore
-    }
-    dt.items.add(file);
-    input.files = dt.files;
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    input.dispatchEvent(new Event("change", { bubbles: true }));
-
+  async function waitForNewAttachment(before, filename, timeoutMs = 45000) {
     const start = Date.now();
-    while (Date.now() - start < 12000) {
-      if (attachmentCount() > before) return { ok: true, method: "file-input" };
+    let namedSince = null;
+    while (Date.now() - start < timeoutMs) {
+      const after = attachmentCount();
+      const named = attachmentMentionsFilename(filename);
+      const uploading = isUploadInFlight();
+      if ((after > before || named) && !uploading) {
+        if (named || after > before) {
+          if (namedSince == null) namedSince = Date.now();
+          // Require a short stable window so we don't race a half-uploaded chip.
+          if (Date.now() - namedSince >= 400) {
+            return { ok: true, before, after: attachmentCount(), named };
+          }
+        }
+      } else {
+        namedSince = null;
+      }
       await sleep(300);
     }
+    return {
+      ok: false,
+      before,
+      after: attachmentCount(),
+      named: attachmentMentionsFilename(filename),
+      uploading: isUploadInFlight(),
+    };
+  }
+
+  async function attachImageViaFileInput(file) {
+    let input = findImageFileInput();
+    if (!input) {
+      // Some shells only mount the picker after opening the attach menu.
+      const form = findComposerForm() || document;
+      const openBtn = [...form.querySelectorAll("button")].find((b) =>
+        /add files|attach|upload|photos/i.test(
+          `${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`
+        )
+      );
+      if (openBtn) {
+        try {
+          openBtn.click();
+          await sleep(400);
+        } catch {
+          // ignore
+        }
+        input = findImageFileInput();
+      }
+    }
+    if (!input) {
+      return {
+        ok: false,
+        reason: "no file input",
+        diagnostics: {
+          form: Boolean(findComposerForm()),
+          fileInputs: document.querySelectorAll('input[type="file"]').length,
+        },
+      };
+    }
+
+    const before = attachmentCount();
+    await waitForUploadHandler(input, 8000);
+    const assigned = assignFilesToInput(input, [file]);
+    if (!assigned.ok) return { ...assigned, before, after: attachmentCount() };
+
+    const waited = await waitForNewAttachment(before, file.name, 45000);
+    if (waited.ok) return { ok: true, method: "file-input", ...waited };
+
     // Do NOT claim success without a visible attachment — that caused ChatGPT
     // to "run" later with missing images/prompt from the annotation page.
     return {
       ok: false,
       reason: "file-input did not show a new attachment",
-      before,
-      after: attachmentCount(),
+      inputId: input.id || null,
+      inputTestId: input.getAttribute("data-testid"),
+      accept: input.getAttribute("accept"),
+      reactReady: hasReactUploadHandler(input),
+      ...waited,
     };
+  }
+
+  function buildClipboardData(file) {
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    return dt;
   }
 
   async function pasteImageToComposer(file) {
     const composer = await focusComposer();
-    const dt = new DataTransfer();
-    dt.items.add(file);
-    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true });
-    Object.defineProperty(pasteEvent, "clipboardData", {
-      value: dt,
-      writable: false,
-    });
-    composer.dispatchEvent(pasteEvent);
+    const dt = buildClipboardData(file);
 
-    // Also try on the form — some handlers listen higher up
-    const form = findComposerForm();
-    if (form) {
-      const pasteEvent2 = new Event("paste", { bubbles: true, cancelable: true });
-      Object.defineProperty(pasteEvent2, "clipboardData", {
-        value: dt,
-        writable: false,
-      });
-      form.dispatchEvent(pasteEvent2);
-    }
+    const dispatchPaste = (target) => {
+      if (!target) return;
+      let evt;
+      try {
+        evt = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+      } catch {
+        evt = new Event("paste", { bubbles: true, cancelable: true });
+        try {
+          Object.defineProperty(evt, "clipboardData", { value: dt, writable: false });
+        } catch {
+          // ignore
+        }
+      }
+      target.dispatchEvent(evt);
+    };
+
+    dispatchPaste(composer);
+    dispatchPaste(findComposerForm());
     return { ok: true, method: "paste-event" };
+  }
+
+  async function dropImageOnComposer(file) {
+    const composer = await focusComposer();
+    const form = findComposerForm() || composer;
+    const dt = buildClipboardData(file);
+    const fire = (type, target) => {
+      const evt = new DragEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        dataTransfer: dt,
+      });
+      target.dispatchEvent(evt);
+    };
+    fire("dragenter", form);
+    fire("dragover", form);
+    fire("drop", form);
+    fire("drop", composer);
+    return { ok: true, method: "drop-event" };
   }
 
   async function pasteImage(base64, mime, filename) {
     const blob = base64ToBlob(base64, mime || "image/png");
     const file = new File([blob], filename || "image.png", {
       type: mime || "image/png",
+      lastModified: Date.now(),
     });
 
     const before = attachmentCount();
+    const attempts = [];
 
     // 1) Preferred: hidden file input inside composer form
     const viaInput = await attachImageViaFileInput(file);
-    if (viaInput.ok && attachmentCount() > before) {
-      await sleep(400);
+    attempts.push({ method: "file-input", ...viaInput });
+    if (viaInput.ok) {
+      await sleep(300);
       return viaInput;
     }
 
-    // 2) Fallback: synthetic paste onto ProseMirror composer
+    // 2) Fallback: ClipboardEvent paste onto ProseMirror / form
     await pasteImageToComposer(file);
-    const start = Date.now();
-    while (Date.now() - start < 8000) {
-      if (attachmentCount() > before) {
-        await sleep(400);
-        return { ok: true, method: "paste-event" };
+    {
+      const waited = await waitForNewAttachment(before, file.name, 12000);
+      attempts.push({ method: "paste-event", ...waited });
+      if (waited.ok) {
+        await sleep(300);
+        return { ok: true, method: "paste-event", ...waited };
       }
-      await sleep(300);
     }
 
-    // 3) Last resort: navigator.clipboard write + Ctrl+V (may require focus/permissions)
+    // 3) Drag/drop onto composer (same ingest path as manual drop)
+    await dropImageOnComposer(file);
+    {
+      const waited = await waitForNewAttachment(before, file.name, 12000);
+      attempts.push({ method: "drop-event", ...waited });
+      if (waited.ok) {
+        await sleep(300);
+        return { ok: true, method: "drop-event", ...waited };
+      }
+    }
+
+    // 4) Last resort: navigator.clipboard write + Ctrl+V
     try {
       await focusComposer();
       await navigator.clipboard.write([
@@ -231,21 +514,29 @@
           key: "v",
           code: "KeyV",
           ctrlKey: true,
+          metaKey: true,
           bubbles: true,
         })
       );
-      await sleep(800);
-      if (attachmentCount() > before) return { ok: true, method: "clipboard-write" };
-    } catch {
-      // clipboard may be denied
+      const waited = await waitForNewAttachment(before, file.name, 5000);
+      attempts.push({ method: "clipboard-write", ...waited });
+      if (waited.ok) return { ok: true, method: "clipboard-write", ...waited };
+    } catch (err) {
+      attempts.push({
+        method: "clipboard-write",
+        ok: false,
+        reason: String(err?.message || err),
+      });
     }
 
     return {
       ok: false,
       reason: "failed to attach image to ChatGPT composer",
+      filename: file.name,
       before,
       after: attachmentCount(),
       viaInput,
+      attempts,
     };
   }
 

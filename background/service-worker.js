@@ -816,11 +816,25 @@ async function pastePromptAndImages(gptId, prompt, images) {
     );
     attached.push({ index: i, ...(result || {}) });
     if (!result?.ok) {
+      const detail = [
+        result?.reason || `failed attaching image ${i + 1}`,
+        result?.viaInput?.reason ? `viaInput=${result.viaInput.reason}` : null,
+        result?.viaInput?.inputId ? `input=#${result.viaInput.inputId}` : null,
+        typeof result?.before === "number" ? `before=${result.before}` : null,
+        typeof result?.after === "number" ? `after=${result.after}` : null,
+        result?.attempts?.length
+          ? `attempts=${result.attempts.map((a) => a.method).join("|")}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join("; ");
+      log(`Attach image ${i + 1}/${images.length} failed: ${detail}`, "warn");
       return {
         ok: false,
         reason: result?.reason || `failed attaching image ${i + 1}`,
+        detail,
         attached,
-        attachmentCount: result?.attachmentCount,
+        attachmentCount: result?.attachmentCount ?? result?.after,
         expected: images.length,
       };
     }
@@ -1393,7 +1407,8 @@ async function runOneTask() {
   );
   if (!paste?.ok) {
     throw new Error(
-      paste?.reason ||
+      paste?.detail ||
+        paste?.reason ||
         `paste failed (attachments=${paste?.attachmentCount ?? "?"}/${images.length})`
     );
   }
