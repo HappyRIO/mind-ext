@@ -31,7 +31,6 @@ const state = {
   mode: DEFAULT_MODE,
   taskType: DEFAULT_TASK_TYPE,
   imageInput: DEFAULT_IMAGE_INPUT,
-  imgbbExpiration: DEFAULT_IMGBB_EXPIRATION_SEC,
   running: false,
   phase: "idle",
   status: "Idle",
@@ -69,7 +68,6 @@ function publicState() {
     imageInput: state.imageInput,
     imageInputLabel: IMAGE_INPUT_LABELS[state.imageInput] || state.imageInput,
     hasImgbbKey: Boolean(String(IMGBB_API_KEY || "").trim()),
-    imgbbExpiration: state.imgbbExpiration || DEFAULT_IMGBB_EXPIRATION_SEC,
     running: state.running,
     phase: state.phase,
     status: state.status,
@@ -208,12 +206,7 @@ function sleep(ms) {
 }
 
 async function loadPersisted() {
-  const data = await chrome.storage.local.get([
-    "mode",
-    "taskType",
-    "imageInput",
-    "imgbbExpiration",
-  ]);
+  const data = await chrome.storage.local.get(["mode", "taskType", "imageInput"]);
   if (data.mode && Object.values(MODES).includes(data.mode)) {
     state.mode = data.mode;
   }
@@ -222,10 +215,6 @@ async function loadPersisted() {
   }
   if (data.imageInput && Object.values(IMAGE_INPUT).includes(data.imageInput)) {
     state.imageInput = data.imageInput;
-  }
-  const exp = Number(data.imgbbExpiration);
-  if (Number.isFinite(exp) && exp >= 60) {
-    state.imgbbExpiration = Math.floor(exp);
   }
 }
 
@@ -817,10 +806,7 @@ async function uploadImageToImgbb({ base64, filename }) {
   if (b64.includes(",")) b64 = b64.split(",").pop();
   if (!b64) throw new Error(`empty image data for ${filename || "image"}`);
 
-  const expiration = Math.max(
-    60,
-    Number(state.imgbbExpiration) || DEFAULT_IMGBB_EXPIRATION_SEC
-  );
+  const expiration = DEFAULT_IMGBB_EXPIRATION_SEC;
   const qs = new URLSearchParams({
     key,
     expiration: String(expiration),
@@ -899,7 +885,7 @@ async function buildRehostedLinkPayload(extract, annotationTabId) {
     if (i < images.length - 1) await sleep(350);
   }
   log(
-    `Prepared ${items.length} ImgBB links for ChatGPT (expiry ${Math.round((state.imgbbExpiration || DEFAULT_IMGBB_EXPIRATION_SEC) / 3600)}h)`
+    `Prepared ${items.length} ImgBB links for ChatGPT (expiry ${Math.round(DEFAULT_IMGBB_EXPIRATION_SEC / 3600)}h)`
   );
   return items;
 }
@@ -2531,17 +2517,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             `Image input set to ${IMAGE_INPUT_LABELS[state.imageInput] || state.imageInput}`
           );
           emit();
-        }
-        return publicState();
-      }
-      case MSG.SET_IMGBB_SETTINGS: {
-        if (!state.running) {
-          const exp = Number(payload?.expiration);
-          if (Number.isFinite(exp) && exp >= 60) {
-            state.imgbbExpiration = Math.floor(exp);
-            await chrome.storage.local.set({ imgbbExpiration: state.imgbbExpiration });
-            emit();
-          }
         }
         return publicState();
       }

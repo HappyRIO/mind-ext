@@ -50,22 +50,21 @@
       </label>
     </section>
 
-    <section id="imgbbSettings" class="imgbb-settings hidden" aria-label="ImgBB settings">
-      <div class="imgbb-row">
-        <label class="imgbb-label" for="imgbbExpiration">Link expiry</label>
-        <select id="imgbbExpiration" class="imgbb-input">
-          <option value="3600">1 hour</option>
-          <option value="21600" selected>6 hours</option>
-          <option value="86400">24 hours</option>
-          <option value="604800">7 days</option>
-        </select>
-      </div>
-      <p class="imgbb-hint">
-        Links mode rehosts via ImgBB (API key built-in) so ChatGPT can fetch public image URLs.
-      </p>
-    </section>
-
     <section class="status-card">
+      <button
+        id="btnProbe"
+        class="probe-icon"
+        type="button"
+        title="Refresh status"
+        aria-label="Refresh status"
+      >
+        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+          <path
+            fill="currentColor"
+            d="M17.65 6.35A7.95 7.95 0 0 0 12 4V1L7 6l5 5V7c2.76 0 5 2.24 5 5a5 5 0 0 1-8.9 3.1L6.7 16.5A7.97 7.97 0 0 0 12 20c4.42 0 8-3.58 8-8 0-2.21-.9-4.21-2.35-5.65z"
+          />
+        </svg>
+      </button>
       <div class="row">
         <span class="label">Task type</span>
         <span id="taskTypeState">—</span>
@@ -100,7 +99,6 @@
       </div>
       <p id="status" class="status-text">Idle</p>
       <pre id="parse" class="parse hidden"></pre>
-      <button id="btnProbe" class="ghost probe-btn" type="button">Refresh status</button>
     </section>
 
     <section class="actions">

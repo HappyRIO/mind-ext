@@ -42,14 +42,8 @@ export const IMAGE_INPUT_LABELS = {
 export const IMGBB_UPLOAD_URL = "https://api.imgbb.com/1/upload";
 /** Hardcoded ImgBB API key for Links rehost. */
 export const IMGBB_API_KEY = "7cd57ba4c7bd120850dc0d745a7d612b";
-/** Default public link lifetime (6 hours). */
-export const DEFAULT_IMGBB_EXPIRATION_SEC = 6 * 60 * 60;
-export const IMGBB_EXPIRATION_OPTIONS = [
-  { value: 3600, label: "1 hour" },
-  { value: 21600, label: "6 hours" },
-  { value: 86400, label: "24 hours" },
-  { value: 604800, label: "7 days" },
-];
+/** Public ImgBB link lifetime (1 hour). */
+export const DEFAULT_IMGBB_EXPIRATION_SEC = 60 * 60;
 
 export const MAX_TASKS_PER_HIT = 20;
 
@@ -96,7 +90,6 @@ export const MSG = {
   SET_MODE: "SET_MODE",
   SET_TASK_TYPE: "SET_TASK_TYPE",
   SET_IMAGE_INPUT: "SET_IMAGE_INPUT",
-  SET_IMGBB_SETTINGS: "SET_IMGBB_SETTINGS",
   SET_COMPLETED: "SET_COMPLETED",
   PROBE_STATUS: "PROBE_STATUS",
   START: "START",

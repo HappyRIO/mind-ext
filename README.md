@@ -20,7 +20,7 @@ Switch in the side panel (also auto-detected from the open annotation page):
 Side-panel switch (persisted):
 
 - **Files** (default): capture/attach image bytes to ChatGPT (original quality; subject to ChatGPT upload limits).
-- **Links (ImgBB)**: capture images → upload to [ImgBB](https://api.imgbb.com/) → paste public `Reference N` / `Image 1` / `Image 2` URLs + prompt into ChatGPT (no ChatGPT file uploads). ImgBB API key is hardcoded in `shared/constants.js`; optional link expiry in the side panel (default 6h).
+- **Links (ImgBB)**: capture images → upload to [ImgBB](https://api.imgbb.com/) → paste public `Reference N` / `Image 1` / `Image 2` URLs + prompt into ChatGPT (no ChatGPT file uploads). ImgBB API key is hardcoded; public links expire after **1 hour**.
 
 ## Workflow
 
