@@ -1,35 +1,85 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.18";
+  const BUILD = "0.2.25";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
 
+  const TASK_KINDS = {
+    METARERANKER: "metareranker",
+    SBS: "sbs_editing",
+  };
+
   const SELECTORS = {
-    prompt: "#prompt-display",
-    hintsList: "#hints-list",
-    img1: "#img-1",
-    img2: "#img-2",
-    panel1: "#panel-1",
-    panel2: "#panel-2",
+    // Shared host chrome
     submit: "#submitBtn",
     form: "#labelForm",
     timer: "#expirationTimer",
     cooldown: "#submitCooldownShield",
     expirationModal: "#expirationModal",
     expirationOk: "#expirationModalOkBtn",
+    // metareranker (Prompt A/B)
+    prompt: "#prompt-display",
+    hintsList: "#hints-list",
+    img1: "#img-1",
+    img2: "#img-2",
+    panel1: "#panel-1",
+    panel2: "#panel-2",
+    // sbs_editing (better response)
+    sbsRoot: "#sbsRoot",
+    promptText: "#promptText",
+    refThumbs: "#refThumbs",
+    refImg: "#refImg",
+    genView: "#genView",
+    pick0: "#pick0",
+    pick1: "#pick1",
+    status: "#status",
   };
 
-  function isAnnotationPage() {
-    // Full task UI
+  function detectTaskKind() {
+    // Prefer the more specific SBS workbench when present.
+    if (
+      document.querySelector(SELECTORS.sbsRoot) &&
+      (document.querySelector(SELECTORS.promptText) || document.querySelector(SELECTORS.pick0))
+    ) {
+      return TASK_KINDS.SBS;
+    }
     if (
       document.querySelector(SELECTORS.prompt) &&
       document.querySelector(SELECTORS.img1) &&
-      document.querySelector(SELECTORS.img2) &&
-      document.querySelector(SELECTORS.submit)
+      document.querySelector(SELECTORS.img2)
     ) {
-      return true;
+      return TASK_KINDS.METARERANKER;
+    }
+    if (document.querySelector(SELECTORS.pick0) || document.querySelector(SELECTORS.sbsRoot)) {
+      return TASK_KINDS.SBS;
+    }
+    if (document.querySelector(SELECTORS.form) && document.querySelector(SELECTORS.img1)) {
+      return TASK_KINDS.METARERANKER;
+    }
+    return null;
+  }
+
+  function isAnnotationPage() {
+    const kind = detectTaskKind();
+    if (kind === TASK_KINDS.SBS) {
+      if (
+        document.querySelector(SELECTORS.sbsRoot) &&
+        document.querySelector(SELECTORS.submit)
+      ) {
+        return true;
+      }
+    }
+    if (kind === TASK_KINDS.METARERANKER) {
+      if (
+        document.querySelector(SELECTORS.prompt) &&
+        document.querySelector(SELECTORS.img1) &&
+        document.querySelector(SELECTORS.img2) &&
+        document.querySelector(SELECTORS.submit)
+      ) {
+        return true;
+      }
     }
     // Expired / partial UI still counts — form + submit or HIT counter
     if (document.querySelector(SELECTORS.form) && document.querySelector(SELECTORS.submit)) {
@@ -41,6 +91,8 @@
     const bodyText = document.body?.innerText || "";
     if (/Tasks Completed in this HIT/i.test(bodyText)) return true;
     if (/Generated image 1/i.test(bodyText) && /Generated image 2/i.test(bodyText)) return true;
+    if (/Image 1 is better/i.test(bodyText) && /Image 2 is better/i.test(bodyText)) return true;
+    if (/Training stage\s+\d+/i.test(bodyText)) return true;
     return false;
   }
 
@@ -53,12 +105,42 @@
   }
 
   function collectReferenceImages() {
-    const root = document.querySelector(SELECTORS.hintsList);
+    const kind = detectTaskKind();
+    let root = null;
+    if (kind === TASK_KINDS.SBS) {
+      root = document.querySelector(SELECTORS.refThumbs);
+    } else {
+      root = document.querySelector(SELECTORS.hintsList);
+    }
     if (!root) return [];
     return [...root.querySelectorAll("img")].filter((img) => {
       const src = img.currentSrc || img.src || "";
       return src && !src.startsWith("data:image/svg");
     });
+  }
+
+  function getGeneratedImageElements() {
+    const kind = detectTaskKind();
+    if (kind === TASK_KINDS.SBS) {
+      const gen0 = document.querySelector(`${SELECTORS.genView} [data-view="gen0"] img.gimg`);
+      const gen1 = document.querySelector(`${SELECTORS.genView} [data-view="gen1"] img.gimg`);
+      // Fallback if data-view markup differs
+      if (!gen0 || !gen1) {
+        const imgs = [...(document.querySelector(SELECTORS.genView)?.querySelectorAll("img.gimg") || [])];
+        return { imgA: imgs[0] || null, imgB: imgs[1] || null };
+      }
+      return { imgA: gen0, imgB: gen1 };
+    }
+    return {
+      imgA: document.querySelector(SELECTORS.img1),
+      imgB: document.querySelector(SELECTORS.img2),
+    };
+  }
+
+  function getPromptElement() {
+    const kind = detectTaskKind();
+    if (kind === TASK_KINDS.SBS) return document.querySelector(SELECTORS.promptText);
+    return document.querySelector(SELECTORS.prompt);
   }
 
   function collectReferenceImageUrls() {
@@ -189,8 +271,7 @@
 
   async function exportTaskImages() {
     const refs = collectReferenceImages();
-    const imgA = document.querySelector(SELECTORS.img1);
-    const imgB = document.querySelector(SELECTORS.img2);
+    const { imgA, imgB } = getGeneratedImageElements();
     const list = [
       ...refs.map((img, i) => ({ img, filename: `reference-${i + 1}.png` })),
       { img: imgA, filename: "image-A.png" },
@@ -239,9 +320,10 @@
   }
 
   function taskFingerprint() {
-    const p = textOf(document.querySelector(SELECTORS.prompt)).slice(0, 200);
-    const a = document.querySelector(SELECTORS.img1)?.src || "";
-    const b = document.querySelector(SELECTORS.img2)?.src || "";
+    const p = textOf(getPromptElement()).slice(0, 200);
+    const { imgA, imgB } = getGeneratedImageElements();
+    const a = imgA?.currentSrc || imgA?.src || "";
+    const b = imgB?.currentSrc || imgB?.src || "";
     return `${p}||${a.slice(-80)}||${b.slice(-80)}`;
   }
 
@@ -254,13 +336,11 @@
   }
 
   function contentReady() {
-    const prompt = textOf(document.querySelector(SELECTORS.prompt));
-    const a = document.querySelector(SELECTORS.img1);
-    const b = document.querySelector(SELECTORS.img2);
-    const refs = [
-      ...(document.querySelector(SELECTORS.hintsList)?.querySelectorAll("img") || []),
-    ];
-    const refOk = refs.every((img) => imgReady(img));
+    const kind = detectTaskKind();
+    const prompt = textOf(getPromptElement());
+    const { imgA: a, imgB: b } = getGeneratedImageElements();
+    const refs = collectReferenceImages();
+    const refOk = refs.length === 0 ? true : refs.every((img) => imgReady(img));
     const imagesOk = imgReady(a) && imgReady(b) && refOk;
     return {
       ready: Boolean(prompt) && imagesOk,
@@ -270,6 +350,7 @@
       img2: imgReady(b),
       refCount: refs.length,
       refsOk: refOk,
+      taskKind: kind,
       timerText: textOf(document.querySelector(SELECTORS.timer)),
     };
   }
@@ -320,16 +401,19 @@
       return { ok: false, reason: "not an annotation page" };
     }
 
-    const prompt = textOf(document.querySelector(SELECTORS.prompt));
+    const kind = detectTaskKind();
+    const prompt = textOf(getPromptElement());
     if (!prompt) return { ok: false, reason: "prompt empty" };
 
-    const imageA = document.querySelector(SELECTORS.img1)?.src;
-    const imageB = document.querySelector(SELECTORS.img2)?.src;
+    const { imgA, imgB } = getGeneratedImageElements();
+    const imageA = imgA?.currentSrc || imgA?.src;
+    const imageB = imgB?.currentSrc || imgB?.src;
     if (!imageA || !imageB) return { ok: false, reason: "missing generated images" };
 
     const references = collectReferenceImageUrls();
     return {
       ok: true,
+      taskKind: kind,
       prompt,
       references,
       imageA,
@@ -340,7 +424,7 @@
     };
   }
 
-  function clickPanel(which) {
+  function clickMetaPanel(which) {
     const panel = document.querySelector(
       which === "A" ? SELECTORS.panel1 : SELECTORS.panel2
     );
@@ -362,9 +446,44 @@
     return {
       ok: true,
       choice: which,
+      taskKind: TASK_KINDS.METARERANKER,
       radioValue: radio?.value || null,
       selected: Boolean(radio?.checked || panel.classList.contains("selected")),
     };
+  }
+
+  function clickSbsPick(which) {
+    // Internal A/B → Image 1 / Image 2 pick buttons
+    const btn = document.querySelector(which === "A" ? SELECTORS.pick0 : SELECTORS.pick1);
+    if (!btn) return { ok: false, reason: `pick button for Image ${which === "A" ? "1" : "2"} not found` };
+
+    try {
+      btn.focus();
+      btn.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, view: window })
+      );
+      btn.click();
+    } catch {
+      btn.click();
+    }
+
+    const pressed = btn.getAttribute("aria-pressed") === "true";
+    const status = textOf(document.querySelector(SELECTORS.status));
+    return {
+      ok: true,
+      choice: which,
+      taskKind: TASK_KINDS.SBS,
+      label: which === "A" ? "Image 1" : "Image 2",
+      selected: pressed || /image\s*[12]/i.test(status),
+      status,
+    };
+  }
+
+  function clickPanel(which) {
+    const choice = which === "B" ? "B" : "A";
+    const kind = detectTaskKind();
+    if (kind === TASK_KINDS.SBS) return clickSbsPick(choice);
+    return clickMetaPanel(choice);
   }
 
   function isSubmitBlocked() {
@@ -524,8 +643,11 @@
     const headerStrong = textOf(
       document.querySelector(".card-body > .d-flex strong, .card-body strong")
     );
+    const headerRow = textOf(
+      document.querySelector(".card-body > .d-flex, .navbar + .container-fluid .d-flex")
+    );
     const bodyHead = textOf(document.body).slice(0, 4000);
-    const snippets = [headerStrong, bodyHead].filter(Boolean);
+    const snippets = [headerStrong, headerRow, bodyHead].filter(Boolean);
 
     // Preferred live label: "Tasks Completed in this HIT: 1/20"
     for (const t of snippets) {
@@ -539,6 +661,25 @@
           completed,
           source: "hit-completed",
           headerText: headerStrong || m[0],
+        };
+      }
+    }
+
+    // SBS training: "Training stage 1/10: … — task 1 of 4."
+    for (const t of snippets) {
+      const stage = t.match(/Training\s+stage\s+(\d+)\s*\/\s*(\d+)/i);
+      const taskOf = t.match(/[—\-–]\s*task\s+(\d+)\s+of\s+(\d+)/i);
+      if (stage && taskOf) {
+        const current = Number(taskOf[1]);
+        const total = Number(taskOf[2]);
+        return {
+          current,
+          total,
+          completed: Math.max(0, current - 1),
+          source: "sbs-training",
+          trainingStage: Number(stage[1]),
+          trainingStages: Number(stage[2]),
+          headerText: (headerStrong || headerRow || "").slice(0, 120) || stage[0],
         };
       }
     }
@@ -569,13 +710,14 @@
 
   function getPageStatus() {
     const annotation = isAnnotationPage();
+    const kind = detectTaskKind();
     const timer = getTimerInfo();
     const progress = detectTaskProgress();
-    const img1 = document.querySelector(SELECTORS.img1);
-    const img2 = document.querySelector(SELECTORS.img2);
+    const { imgA, imgB } = getGeneratedImageElements();
     return {
       ok: true,
       isAnnotationPage: annotation,
+      taskKind: kind,
       url: location.href,
       title: document.title,
       expired: Boolean(timer.expired),
@@ -584,12 +726,10 @@
       remainingMs: timer.remainingMs || 0,
       progress,
       fingerprint: annotation ? taskFingerprint() : null,
-      imagesPresent: Boolean(img1 && img2),
-      imagesLoaded: Boolean(imgReady(img1) && imgReady(img2)),
+      imagesPresent: Boolean(imgA && imgB),
+      imagesLoaded: Boolean(imgReady(imgA) && imgReady(imgB)),
       referenceCount: collectReferenceImageUrls().length,
-      promptPreview: annotation
-        ? textOf(document.querySelector(SELECTORS.prompt)).slice(0, 160)
-        : "",
+      promptPreview: annotation ? textOf(getPromptElement()).slice(0, 160) : "",
     };
   }
 
@@ -614,6 +754,7 @@
           return {
             ok: true,
             isAnnotationPage: isAnnotationPage(),
+            taskKind: detectTaskKind(),
             url: location.href,
             build: BUILD,
           };

@@ -1,6 +1,9 @@
 import {
   MODES,
   DEFAULT_MODE,
+  TASK_TYPES,
+  DEFAULT_TASK_TYPE,
+  TASK_TYPE_LABELS,
   MAX_TASKS_PER_HIT,
   IMAGE_LOAD_MIN_MS,
   IMAGE_LOAD_MAX_MS,
@@ -15,6 +18,7 @@ import { parseEvaluationReply, isExtraLow, isTie } from "../shared/parse.js";
 
 const state = {
   mode: DEFAULT_MODE,
+  taskType: DEFAULT_TASK_TYPE,
   running: false,
   phase: "idle",
   status: "Idle",
@@ -46,6 +50,8 @@ function emit() {
 function publicState() {
   return {
     mode: state.mode,
+    taskType: state.taskType,
+    taskTypeLabel: TASK_TYPE_LABELS[state.taskType] || state.taskType,
     running: state.running,
     phase: state.phase,
     status: state.status,
@@ -60,6 +66,15 @@ function publicState() {
     chatgptTabId: state.chatgptTabId,
     pageStatus: state.pageStatus,
   };
+}
+
+/** Display label for Image A/B vs Image 1/2 depending on task type. */
+function choiceLabel(choice) {
+  if (choice === "TIE" || choice === "Tie") return "Tie";
+  const sbs = state.taskType === TASK_TYPES.SBS_EDITING;
+  if (choice === "A") return sbs ? "Image 1" : "Image A";
+  if (choice === "B") return sbs ? "Image 2" : "Image B";
+  return `Image ${choice}`;
 }
 
 function log(message, level = "info") {
@@ -148,9 +163,12 @@ function sleep(ms) {
 }
 
 async function loadPersisted() {
-  const data = await chrome.storage.local.get(["mode"]);
+  const data = await chrome.storage.local.get(["mode", "taskType"]);
   if (data.mode && Object.values(MODES).includes(data.mode)) {
     state.mode = data.mode;
+  }
+  if (data.taskType && Object.values(TASK_TYPES).includes(data.taskType)) {
+    state.taskType = data.taskType;
   }
 }
 
@@ -510,8 +528,19 @@ function looksLikeAnnotationUrl(url = "") {
   return (
     /azurewebsites\.net/i.test(url) ||
     /projectId=sr_metareranker/i.test(url) ||
+    /projectId=sbs_editing/i.test(url) ||
     /label-exhed/i.test(url)
   );
+}
+
+function urlMatchesTaskType(url = "", taskType = state.taskType) {
+  if (taskType === TASK_TYPES.SBS_EDITING) {
+    return /projectId=sbs_editing/i.test(url);
+  }
+  if (taskType === TASK_TYPES.METARERANKER) {
+    return /projectId=sr_metareranker/i.test(url);
+  }
+  return false;
 }
 
 function isHttpTab(tab) {
@@ -521,18 +550,22 @@ function isHttpTab(tab) {
 async function findAnnotationTab({ quiet = false } = {}) {
   const tabs = (await chrome.tabs.query({})).filter(isHttpTab);
   const candidates = tabs.filter((t) => looksLikeAnnotationUrl(t.url));
-  const searchOrder = candidates.length ? candidates : tabs;
+  // Prefer tabs whose projectId matches the selected task type.
+  const preferred = candidates.filter((t) => urlMatchesTaskType(t.url));
+  const rest = candidates.filter((t) => !urlMatchesTaskType(t.url));
+  const orderedCandidates = preferred.length ? [...preferred, ...rest] : candidates;
+  const searchOrder = orderedCandidates.length ? orderedCandidates : tabs;
 
   if (!quiet) {
     setPhase(
       "starting",
-      candidates.length
-        ? `Checking ${candidates.length} annotation candidate tab(s)…`
+      orderedCandidates.length
+        ? `Checking ${orderedCandidates.length} annotation candidate tab(s) (${TASK_TYPE_LABELS[state.taskType]})…`
         : `No azure URL match — scanning ${searchOrder.length} tab(s)…`
     );
     log(
-      candidates.length
-        ? `Annotation candidates: ${candidates.map((t) => t.url).join(" | ")}`
+      orderedCandidates.length
+        ? `Annotation candidates (${state.taskType}): ${orderedCandidates.map((t) => t.url).join(" | ")}`
         : "No azure/projectId tab found by URL; falling back to DOM scan"
     );
   }
@@ -543,7 +576,20 @@ async function findAnnotationTab({ quiet = false } = {}) {
     }
     try {
       const res = await pingTab(tab.id, "ANNOTATION_PING");
-      if (res?.ok && res.isAnnotationPage) return tab;
+      if (res?.ok && res.isAnnotationPage) {
+        if (res.taskKind && Object.values(TASK_TYPES).includes(res.taskKind)) {
+          if (res.taskKind !== state.taskType) {
+            log(
+              `Detected page task type ${res.taskKind} (switch was ${state.taskType}) — using page type`,
+              "warn"
+            );
+            state.taskType = res.taskKind;
+            await chrome.storage.local.set({ taskType: state.taskType });
+            emit();
+          }
+        }
+        return tab;
+      }
       if (looksLikeAnnotationUrl(tab.url)) {
         // Trust known host even if DOM ping is soft-failing (e.g. expired modal)
         return tab;
@@ -875,6 +921,17 @@ async function probeAnnotationStatus() {
 
     const status = await sendToTab(tabId, "ANNOTATION_PAGE_STATUS");
     state.pageStatus = status;
+    if (
+      status?.taskKind &&
+      Object.values(TASK_TYPES).includes(status.taskKind) &&
+      status.taskKind !== state.taskType
+    ) {
+      state.taskType = status.taskKind;
+      await chrome.storage.local.set({ taskType: state.taskType });
+      log(
+        `Task type synced from page: ${TASK_TYPE_LABELS[state.taskType] || state.taskType}`
+      );
+    }
     emit();
     return status;
   } catch (err) {
@@ -982,8 +1039,14 @@ async function runOneTask() {
   const extract = await sendToTab(annId, "ANNOTATION_EXTRACT");
   if (!extract?.ok) throw new Error(extract?.reason || "extract failed");
   state.lastExtract = extract;
+  if (extract.taskKind && Object.values(TASK_TYPES).includes(extract.taskKind)) {
+    if (extract.taskKind !== state.taskType) {
+      state.taskType = extract.taskKind;
+      await chrome.storage.local.set({ taskType: state.taskType });
+    }
+  }
   log(
-    `Extracted prompt (${extract.prompt.length} chars), refs=${extract.references.length}`
+    `Extracted prompt (${extract.prompt.length} chars), refs=${extract.references.length}, type=${state.taskType}`
   );
 
   assertRunning();
@@ -1144,7 +1207,7 @@ async function runOneTask() {
   log(
     parsed.tie
       ? `Parsed → Tie (neither better), Confidence: ${confLabel}`
-      : `Parsed → Image ${parsed.choice}, Confidence: ${confLabel}`
+      : `Parsed → ${choiceLabel(parsed.choice)}, Confidence: ${confLabel}`
   );
 
   if (state.mode === MODES.STEP) {
@@ -1152,15 +1215,19 @@ async function runOneTask() {
       "confirm_answer",
       parsed.tie
         ? `Confirm Tie / ${confLabel} (will skip & wait expire)`
-        : `Confirm: Image ${parsed.choice} / ${confLabel}`
+        : `Confirm: ${choiceLabel(parsed.choice)} / ${confLabel}`
     );
-    const action = await waitForConfirm("answer", parsed);
+    const action = await waitForConfirm("answer", {
+      ...parsed,
+      choiceLabel: choiceLabel(parsed.choice),
+    });
     if (action === "retry") return runOneTask();
     if (action === "stop") throw new Error("Stopped by user");
   }
 
   if (isTie(parsed) || isExtraLow(parsed.confidence)) {
     const why = isTie(parsed) ? "Winner is Tie" : "Confidence Extra Low";
+    // SBS UI has no Tie control — still skip & wait expire (same as Extra Low).
     log(`${why} → skip selection, wait for task expiry`, "warn");
     setPhase("skip_expire", `${why}: waiting for task to expire / next pair…`);
     const wait = await waitForNextAnnotationTask(
@@ -1175,22 +1242,29 @@ async function runOneTask() {
   }
 
   assertRunning();
-  setPhase("select", `Selecting Image ${parsed.choice} on annotation page…`);
+  setPhase("select", `Selecting ${choiceLabel(parsed.choice)} on annotation page…`);
   await showTabForPhase("select");
   const sel = await sendToTab(annId, "ANNOTATION_SELECT", { choice: parsed.choice });
   if (!sel?.ok) throw new Error(sel?.reason || "select failed");
-  log(`Selected Image ${parsed.choice}`);
+  log(`Selected ${choiceLabel(parsed.choice)}`);
 
   if (state.mode === MODES.STEP) {
-    setPhase("confirm_select", `Confirm selection Image ${parsed.choice}`);
-    const action = await waitForConfirm("select", { choice: parsed.choice });
+    setPhase("confirm_select", `Confirm selection ${choiceLabel(parsed.choice)}`);
+    const action = await waitForConfirm("select", {
+      choice: parsed.choice,
+      choiceLabel: choiceLabel(parsed.choice),
+    });
     if (action === "retry") return runOneTask();
     if (action === "stop") throw new Error("Stopped by user");
   }
 
   if (state.mode === MODES.STEP || state.mode === MODES.HALF) {
     setPhase("confirm_submit", "Confirm to Submit and continue.");
-    const action = await waitForConfirm("submit", { choice: parsed.choice, confidence: parsed.confidence });
+    const action = await waitForConfirm("submit", {
+      choice: parsed.choice,
+      choiceLabel: choiceLabel(parsed.choice),
+      confidence: parsed.confidence,
+    });
     if (action === "stop") throw new Error("Stopped by user");
     if (action === "retry") return runOneTask();
   }
@@ -1235,7 +1309,9 @@ async function runLoop() {
     await ensureTabs();
     log(`Tabs ready — annotation=${state.annotationTabId}, chatgpt=${state.chatgptTabId}`);
     await prepareSession();
-    log(`Started in ${state.mode} mode at completed ${state.taskIndex}/${MAX_TASKS_PER_HIT}`);
+    log(
+      `Started in ${state.mode} / ${TASK_TYPE_LABELS[state.taskType] || state.taskType} at completed ${state.taskIndex}/${MAX_TASKS_PER_HIT}`
+    );
 
     while (!state.stopRequested && state.taskIndex < MAX_TASKS_PER_HIT) {
       setPhase("task", `Working task ${state.taskIndex + 1}/${MAX_TASKS_PER_HIT}`);
@@ -1299,6 +1375,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         if (Object.values(MODES).includes(payload?.mode)) {
           state.mode = payload.mode;
           await chrome.storage.local.set({ mode: state.mode });
+          emit();
+        }
+        return publicState();
+      }
+      case MSG.SET_TASK_TYPE: {
+        if (!state.running && Object.values(TASK_TYPES).includes(payload?.taskType)) {
+          state.taskType = payload.taskType;
+          await chrome.storage.local.set({ taskType: state.taskType });
+          log(`Task type set to ${TASK_TYPE_LABELS[state.taskType] || state.taskType}`);
           emit();
         }
         return publicState();

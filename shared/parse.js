@@ -28,13 +28,14 @@ export function parseEvaluationReply(text) {
     choice = "TIE";
   } else {
     const winnerMatch =
-      normalized.match(/Winner:\s*Image\s*([AB])/i) ||
+      normalized.match(/Winner:\s*Image\s*([AB12])/i) ||
       normalized.match(/Winner:\s*([AB])\b/i) ||
-      normalized.match(/\b(?:choose|select|pick)\s*Image\s*([AB])\b/i) ||
+      normalized.match(/\b(?:choose|select|pick)\s*Image\s*([AB12])\b/i) ||
       normalized.match(/\bImage\s*([12])\b[^\n]{0,40}\b(?:winner|better|choose)/i);
 
     if (winnerMatch) {
       const raw = winnerMatch[1].toUpperCase();
+      // Image 1/2 (SBS) maps to internal A/B used by the orchestrator.
       if (raw === "1") choice = "A";
       else if (raw === "2") choice = "B";
       else choice = raw;
@@ -65,7 +66,11 @@ export function parseEvaluationReply(text) {
   }
 
   if (!choice) {
-    return { ok: false, reason: "could not find Winner: Image A/B or Tie", raw: normalized };
+    return {
+      ok: false,
+      reason: "could not find Winner: Image A/B (or 1/2) or Tie",
+      raw: normalized,
+    };
   }
   if (!confidence) {
     return {

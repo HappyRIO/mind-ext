@@ -74,6 +74,13 @@ header,
   margin-left: auto;
 }
 
+.task-types {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .mode {
   display: flex;
   align-items: center;

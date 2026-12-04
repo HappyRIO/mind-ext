@@ -28,7 +28,22 @@
       </section>
     </header>
 
+    <section class="task-types" aria-label="Task type">
+      <label class="mode task-type">
+        <input type="radio" name="taskType" value="metareranker" />
+        <span>Prompt A/B</span>
+      </label>
+      <label class="mode task-type">
+        <input type="radio" name="taskType" value="sbs_editing" />
+        <span>SBS response</span>
+      </label>
+    </section>
+
     <section class="status-card">
+      <div class="row">
+        <span class="label">Task type</span>
+        <span id="taskTypeState">—</span>
+      </div>
       <div class="row">
         <span class="label">Page</span>
         <span id="pageState">—</span>

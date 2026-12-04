@@ -1,4 +1,10 @@
-import { MSG, DEFAULT_MODE } from "../shared/constants.js";
+import {
+  MSG,
+  DEFAULT_MODE,
+  DEFAULT_TASK_TYPE,
+  TASK_TYPES,
+  TASK_TYPE_LABELS,
+} from "../shared/constants.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -16,11 +22,20 @@ const els = {
   btnRetry: $("btnRetry"),
   btnProbe: $("btnProbe"),
   btnCopyLog: $("btnCopyLog"),
+  taskTypeState: $("taskTypeState"),
   pageState: $("pageState"),
   expiredState: $("expiredState"),
   timerState: $("timerState"),
   detectedTask: $("detectedTask"),
 };
+
+function formatChoice(choice, taskType) {
+  if (choice === "TIE" || choice === "Tie") return "Tie";
+  const sbs = taskType === TASK_TYPES.SBS_EDITING;
+  if (choice === "A") return sbs ? "Image 1" : "Image A";
+  if (choice === "B") return sbs ? "Image 2" : "Image B";
+  return `Image ${choice}`;
+}
 
 let lastLogs = [];
 
@@ -106,7 +121,11 @@ function renderPageStatus(pageStatus) {
 
   const p = pageStatus.progress;
   if (p?.current != null) {
-    els.detectedTask.textContent = `Task ${p.current} / ${p.total} (done ${p.completed})`;
+    const stage =
+      p.source === "sbs-training" && p.trainingStage != null
+        ? ` · stage ${p.trainingStage}/${p.trainingStages}`
+        : "";
+    els.detectedTask.textContent = `Task ${p.current} / ${p.total} (done ${p.completed})${stage}`;
   } else {
     els.detectedTask.textContent = "not shown on page";
   }
@@ -120,17 +139,29 @@ function render(state) {
     input.disabled = Boolean(state.running);
   });
 
+  document.querySelectorAll('input[name="taskType"]').forEach((input) => {
+    input.checked = input.value === state.taskType;
+    input.disabled = Boolean(state.running);
+  });
+
   els.phase.textContent = state.phase || "idle";
   els.tasks.textContent = `${state.taskIndex || 0} / ${state.maxTasks || 20}`;
   els.status.textContent = state.status || "";
+  els.taskTypeState.textContent =
+    state.taskTypeLabel ||
+    TASK_TYPE_LABELS[state.taskType] ||
+    state.taskType ||
+    "—";
 
   renderPageStatus(state.pageStatus);
+
+  const taskType = state.taskType || DEFAULT_TASK_TYPE;
 
   if (state.lastParse?.ok) {
     els.parse.classList.remove("hidden");
     const winner = state.lastParse.tie
       ? "Winner: Tie (neither better)"
-      : `Winner: Image ${state.lastParse.choice}`;
+      : `Winner: ${formatChoice(state.lastParse.choice, taskType)}`;
     const conf = state.lastParse.confidenceNote
       ? `Confidence: ${state.lastParse.confidence} (${state.lastParse.confidenceNote})`
       : `Confidence: ${state.lastParse.confidence}`;
@@ -153,13 +184,15 @@ function render(state) {
     const conf = detail.confidenceNote
       ? `${detail.confidence} (${detail.confidenceNote})`
       : detail.confidence;
+    const choiceText =
+      detail.choiceLabel || formatChoice(detail.choice, taskType);
     const labels = {
       paste: "Paste ready in ChatGPT. Confirm to send (or Retry).",
       answer: detail.tie
         ? `Tie / ${conf}. Confirm skip & wait expire?`
-        : `Answer: Image ${detail.choice} / ${conf}. Confirm?`,
-      select: `Selected Image ${detail.choice} on site. Confirm?`,
-      submit: `Submit Image ${detail.choice} (${conf})?`,
+        : `Answer: ${choiceText} / ${conf}. Confirm?`,
+      select: `Selected ${choiceText} on site. Confirm?`,
+      submit: `Submit ${choiceText} (${conf})?`,
       parse_fail: `Could not parse reply: ${detail.reason || "unknown"}`,
     };
     els.confirmText.textContent = labels[kind] || "Confirm to continue";
@@ -216,6 +249,14 @@ document.querySelectorAll('input[name="mode"]').forEach((input) => {
   });
 });
 
+document.querySelectorAll('input[name="taskType"]').forEach((input) => {
+  input.addEventListener("change", async () => {
+    if (!input.checked) return;
+    const res = await send(MSG.SET_TASK_TYPE, { taskType: input.value });
+    render(res || (await send(MSG.GET_STATE)));
+  });
+});
+
 chrome.runtime.onMessage.addListener((message) => {
   if (message?.type === MSG.STATE_CHANGED) render(message.state);
   if (message?.type === MSG.LOG) {
@@ -227,6 +268,11 @@ send(MSG.GET_STATE)
   .then(async (state) => {
     if (!state?.mode) {
       document.querySelector(`input[name="mode"][value="${DEFAULT_MODE}"]`).checked = true;
+    }
+    if (!state?.taskType) {
+      document.querySelector(
+        `input[name="taskType"][value="${DEFAULT_TASK_TYPE}"]`
+      ).checked = true;
     }
     render(state);
     const probed = await send(MSG.PROBE_STATUS);

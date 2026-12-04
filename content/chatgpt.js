@@ -524,7 +524,7 @@
     if (!text) return null;
     const winner =
       text.match(/Winner\s*:\s*\**\s*(Tie|Neither)\b/i) ||
-      text.match(/Winner\s*:\s*\**\s*Image\s*([AB])\b/i) ||
+      text.match(/Winner\s*:\s*\**\s*Image\s*([AB12])\b/i) ||
       text.match(/Winner\s*:\s*\**\s*([AB])\b/i);
     if (!winner) return null;
     const after = text.slice(winner.index);

@@ -6,6 +6,21 @@ export const MODES = {
 
 export const DEFAULT_MODE = MODES.STEP;
 
+/** Annotation site workflows the extension can drive. */
+export const TASK_TYPES = {
+  /** sr_metareranker — Image A/B panels + selected_image radios */
+  METARERANKER: "metareranker",
+  /** sbs_editing_v3 — reference pane + Image 1/2 pick buttons */
+  SBS_EDITING: "sbs_editing",
+};
+
+export const DEFAULT_TASK_TYPE = TASK_TYPES.METARERANKER;
+
+export const TASK_TYPE_LABELS = {
+  [TASK_TYPES.METARERANKER]: "Prompt A/B",
+  [TASK_TYPES.SBS_EDITING]: "SBS response",
+};
+
 export const MAX_TASKS_PER_HIT = 20;
 
 export const CONFIDENCE_LEVELS = [
@@ -33,6 +48,7 @@ export const EXPIRE_POLL_MS = 5000;
 export const MSG = {
   GET_STATE: "GET_STATE",
   SET_MODE: "SET_MODE",
+  SET_TASK_TYPE: "SET_TASK_TYPE",
   SET_COMPLETED: "SET_COMPLETED",
   PROBE_STATUS: "PROBE_STATUS",
   START: "START",
