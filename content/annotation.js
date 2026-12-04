@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.28";
+  const BUILD = "0.2.29";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -919,8 +919,22 @@
   /**
    * Training / ground-truth feedback after submit.
    * Correct: alert-success "You are right!…" + #nextTaskBtn
-   * Wrong: alert-danger/warning (exact markup TBD) — same sample must be retried
+   * Wrong: alert-danger "Please take another look:…" — same sample must be retried
    */
+  function parseSuggestedChoiceFromFeedback(blob) {
+    if (!blob) return null;
+    // "Image 2 is the correct winner because…"
+    const winner =
+      blob.match(/\bimage\s*([12])\s+is\s+the\s+correct\s+winner\b/i) ||
+      blob.match(/\bcorrect\s+winner\b[^\n.]{0,60}\bimage\s*([12])\b/i) ||
+      blob.match(/\bimage\s*([12])\s+is\s+(?:the\s+)?(?:correct|better|right)\b/i) ||
+      blob.match(/\b(?:choose|select|pick)\s+image\s*([12])\b/i) ||
+      blob.match(/\bcorrect(?:\s+answer)?(?:\s+is)?\s*image\s*([12])\b/i) ||
+      blob.match(/\bimage\s*([12])\s+wins\b/i);
+    if (!winner) return null;
+    return winner[1] === "2" ? "B" : "A";
+  }
+
   function readTrainingFeedback() {
     const nextBtn = document.querySelector(SELECTORS.nextTask);
     const nextVisible = Boolean(
@@ -954,6 +968,8 @@
       }
       if (
         /alert-danger|alert-warning/i.test(cls) ||
+        /please take another look/i.test(t) ||
+        /\bcorrect\s+winner\b/i.test(t) ||
         /\b(incorrect|not right|wrong answer|try again|unfortunately|should have chosen|please (?:re-?try|choose)|hint:)/i.test(
           t
         )
@@ -983,22 +999,7 @@
       kind = "correct";
     }
 
-    // Heuristic: feedback often names the better image
-    let suggestedChoice = null;
-    const blob = text || "";
-    if (
-      /\bimage\s*2\s*(?:is\s+)?(?:better|wins|correct|right)\b/i.test(blob) ||
-      /\b(?:choose|select|pick)\s*image\s*2\b/i.test(blob) ||
-      /\bcorrect(?:\s+answer)?(?:\s+is)?\s*image\s*2\b/i.test(blob)
-    ) {
-      suggestedChoice = "B";
-    } else if (
-      /\bimage\s*1\s*(?:is\s+)?(?:better|wins|correct|right)\b/i.test(blob) ||
-      /\b(?:choose|select|pick)\s*image\s*1\b/i.test(blob) ||
-      /\bcorrect(?:\s+answer)?(?:\s+is)?\s*image\s*1\b/i.test(blob)
-    ) {
-      suggestedChoice = "A";
-    }
+    const suggestedChoice = parseSuggestedChoiceFromFeedback(text);
 
     return {
       ok: true,

@@ -9,6 +9,7 @@ import {
   IMAGE_LOAD_MAX_MS,
   IMAGE_LOAD_POLL_MS,
   PASTE_GAP_MS,
+  CHATGPT_EVAL_SUFFIX,
   CHAT_REPLY_TIMEOUT_MS,
   CHAT_REPLY_HARD_TIMEOUT_MS,
   EXPIRE_POLL_MS,
@@ -80,6 +81,15 @@ function choiceLabel(choice) {
 
 function maxTasksCap() {
   return state.maxTasks || MAX_TASKS_PER_HIT;
+}
+
+/** Append the evaluation-only instruction to every ChatGPT paste. */
+function withEvalSuffix(prompt) {
+  const base = String(prompt || "").trimEnd();
+  const suffix = CHATGPT_EVAL_SUFFIX;
+  if (!base) return suffix;
+  if (/EVALUATION ONLY:/i.test(base)) return base;
+  return `${base}\n\n${suffix}`;
 }
 
 function syncMaxTasksFromProgress(progress) {
@@ -1145,7 +1155,7 @@ async function runOneTask() {
     gptId,
     "CHATGPT_PASTE_ONLY",
     {
-      prompt: extract.prompt,
+      prompt: withEvalSuffix(extract.prompt),
       images,
       pasteGapMs: PASTE_GAP_MS,
     },
@@ -1385,9 +1395,10 @@ async function pasteFeedbackToChatgpt(gptId, feedbackText, { waitReply = false }
   const text = String(feedbackText || "").trim();
   if (!text) return { ok: false, reason: "empty feedback" };
 
-  const body =
+  const body = withEvalSuffix(
     `[Training feedback from annotation site]\n\n${text}\n\n` +
-    `(Use this feedback to improve the next Winner/Confidence judgments.)`;
+      `(Use this feedback to improve the next Winner/Confidence judgments.)`
+  );
 
   assertRunning();
   setPhase("paste", "Pasting training feedback into ChatGPT…");

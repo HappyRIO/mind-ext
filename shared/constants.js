@@ -38,6 +38,10 @@ export const IMAGE_LOAD_MAX_MS = 10 * 60 * 1000;
 /** Check page/image load status every 10s. */
 export const IMAGE_LOAD_POLL_MS = 10000;
 export const PASTE_GAP_MS = 1200;
+
+/** Appended at the end of every ChatGPT paste (task prompt + training feedback). */
+export const CHATGPT_EVAL_SUFFIX =
+  "(EVALUATION ONLY: Do NOT generate or edit any image. Read the official source instructions, compare Image 1 and Image 2 against the above prompt and references, and select the better candidate using the required evaluation format.)";
 /** Idle wait after send before giving up (extended while Thinking/streaming). */
 export const CHAT_REPLY_TIMEOUT_MS = 10 * 60 * 1000;
 /** Absolute ceiling including long Thinking + streaming. */
