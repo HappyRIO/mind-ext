@@ -37,7 +37,7 @@ Confidence: Low
 8. **SBS training feedback**
    - Correct (`You are right!…`): paste feedback into ChatGPT, then click **To the next task!**
    - Wrong: paste feedback into ChatGPT, select the other image, resubmit (up to 3 retries)
-9. After **20** HIT tasks (or **40** training tasks when the page reports that): stop the extension and notify you. Website is not force-closed.
+9. Stop when the website’s reported batch is done (**20** HIT / **40** training / **30** exam — whatever the page header shows). Website is not force-closed.
 
 ## Setup
 

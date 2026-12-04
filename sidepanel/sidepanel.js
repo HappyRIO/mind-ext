@@ -120,16 +120,37 @@ function renderPageStatus(pageStatus) {
   els.timerState.textContent = pageStatus.timerText || "—";
 
   const p = pageStatus.progress;
-  if (p?.current != null) {
-    const stage =
-      (p.source === "sbs-training" || p.source === "sbs-training-completed") &&
+  if (p?.current != null || p?.completed != null) {
+    const phase =
+      p.phase === "exam" || p.exam
+        ? "exam"
+        : p.phase === "training" || p.training
+          ? "training"
+          : p.phase === "hit"
+            ? "HIT"
+            : "";
+    const total = p.total != null ? p.total : "?";
+    const done = p.completed != null ? p.completed : "?";
+    const cur = p.current != null ? p.current : "?";
+    const stageNum =
       p.trainingStage != null
-        ? ` · stage ${p.trainingStage}/${p.trainingStages}`
+        ? p.trainingStage
+        : p.examStage != null
+          ? p.examStage
+          : null;
+    const stageMax =
+      p.trainingStages != null
+        ? p.trainingStages
+        : p.examStages != null
+          ? p.examStages
+          : null;
+    const stage =
+      stageNum != null && stageMax != null ? ` · stage ${stageNum}/${stageMax}` : "";
+    const stageTask =
+      p.stageTask != null && p.stageTotal != null
+        ? ` · in-stage ${p.stageTask}/${p.stageTotal}`
         : "";
-    const train = p.training || String(p.source || "").startsWith("sbs-training")
-      ? " training"
-      : "";
-    els.detectedTask.textContent = `Task ${p.current} / ${p.total} (done ${p.completed})${train}${stage}`;
+    els.detectedTask.textContent = `${phase ? phase + " " : ""}${cur} / ${total} (done ${done})${stage}${stageTask}`;
   } else {
     els.detectedTask.textContent = "not shown on page";
   }

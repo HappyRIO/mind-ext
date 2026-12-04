@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.32";
+  const BUILD = "0.2.33";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -865,7 +865,23 @@
     const bodyHead = textOf(document.body).slice(0, 4000);
     const snippets = [headerStrong, headerRow, bodyHead].filter(Boolean);
 
-    // Preferred live label: "Tasks Completed in this HIT: 1/20"
+    const stageInfo = (t) => {
+      const trainStage = t.match(/Training\s+stage\s+(\d+)\s*\/\s*(\d+)/i);
+      const examStage = t.match(/Exam\s+stage\s+(\d+)\s*\/\s*(\d+)/i);
+      const stage = trainStage || examStage;
+      const taskOf = t.match(/[—\-–]\s*task\s+(\d+)\s+of\s+(\d+)/i);
+      return {
+        trainingStage: trainStage ? Number(trainStage[1]) : null,
+        trainingStages: trainStage ? Number(trainStage[2]) : null,
+        examStage: examStage ? Number(examStage[1]) : null,
+        examStages: examStage ? Number(examStage[2]) : null,
+        stageTask: taskOf ? Number(taskOf[1]) : null,
+        stageTotal: taskOf ? Number(taskOf[2]) : null,
+        stageKind: trainStage ? "training" : examStage ? "exam" : null,
+      };
+    };
+
+    // Paid HIT: "Tasks Completed in this HIT: 1/20"
     for (const t of snippets) {
       const m = t.match(/Tasks\s+Completed\s+in\s+this\s+HIT:\s*(\d+)\s*\/\s*(\d+)/i);
       if (m) {
@@ -875,53 +891,83 @@
           current: Math.min(total, completed + 1),
           total,
           completed,
+          phase: "hit",
+          useAsMaxTasks: true,
           source: "hit-completed",
           headerText: headerStrong || m[0],
         };
       }
     }
 
-    // SBS training overall: "You have completed 1/40 training tasks"
+    // Overall batch from site header, e.g.:
+    // "You have completed 16/40 training tasks"
+    // "You have completed 5/30 exam tasks"
     for (const t of snippets) {
       const m = t.match(
-        /You have completed\s+(\d+)\s*\/\s*(\d+)\s+training tasks/i
+        /You have completed\s+(\d+)\s*\/\s*(\d+)\s+(training|exam)\s+tasks/i
       );
       if (m) {
         const completed = Number(m[1]);
         const total = Number(m[2]);
-        const stage = t.match(/Training\s+stage\s+(\d+)\s*\/\s*(\d+)/i);
-        const taskOf = t.match(/[—\-–]\s*task\s+(\d+)\s+of\s+(\d+)/i);
+        const phase = m[3].toLowerCase() === "exam" ? "exam" : "training";
+        const extra = stageInfo(t);
         return {
           current: Math.min(total, completed + 1),
           total,
           completed,
-          source: "sbs-training-completed",
-          training: true,
-          trainingStage: stage ? Number(stage[1]) : null,
-          trainingStages: stage ? Number(stage[2]) : null,
-          stageTask: taskOf ? Number(taskOf[1]) : null,
-          stageTotal: taskOf ? Number(taskOf[2]) : null,
+          phase,
+          training: phase === "training",
+          exam: phase === "exam",
+          useAsMaxTasks: true,
+          source: phase === "exam" ? "sbs-exam-completed" : "sbs-training-completed",
+          ...extra,
           headerText: headerStrong || m[0],
         };
       }
     }
 
-    // SBS training: "Training stage 1/10: … — task 1 of 4."
+    // Fallback overall: "You have completed 3/30 tasks" (no training/exam word)
     for (const t of snippets) {
-      const stage = t.match(/Training\s+stage\s+(\d+)\s*\/\s*(\d+)/i);
-      const taskOf = t.match(/[—\-–]\s*task\s+(\d+)\s+of\s+(\d+)/i);
-      if (stage && taskOf) {
-        const current = Number(taskOf[1]);
-        const total = Number(taskOf[2]);
+      const m = t.match(/You have completed\s+(\d+)\s*\/\s*(\d+)\s+tasks\b/i);
+      if (m) {
+        const completed = Number(m[1]);
+        const total = Number(m[2]);
+        const extra = stageInfo(t);
+        const phase =
+          extra.stageKind ||
+          (/exam/i.test(t) ? "exam" : /train/i.test(t) ? "training" : "batch");
         return {
-          current,
+          current: Math.min(total, completed + 1),
           total,
-          completed: Math.max(0, current - 1),
-          source: "sbs-training",
-          training: true,
-          trainingStage: Number(stage[1]),
-          trainingStages: Number(stage[2]),
-          headerText: (headerStrong || headerRow || "").slice(0, 120) || stage[0],
+          completed,
+          phase,
+          training: phase === "training",
+          exam: phase === "exam",
+          useAsMaxTasks: true,
+          source: "sbs-completed",
+          ...extra,
+          headerText: headerStrong || m[0],
+        };
+      }
+    }
+
+    // Stage-local only: "Training/Exam stage … — task 2 of 5."
+    // Do NOT treat stage total (5) as the run length (that is 40/30/20 from overall).
+    for (const t of snippets) {
+      const extra = stageInfo(t);
+      if (extra.stageKind && extra.stageTask != null && extra.stageTotal != null) {
+        return {
+          current: extra.stageTask,
+          // Keep null overall total so syncMaxTasks does not adopt stage size.
+          total: null,
+          completed: Math.max(0, extra.stageTask - 1),
+          phase: extra.stageKind,
+          training: extra.stageKind === "training",
+          exam: extra.stageKind === "exam",
+          useAsMaxTasks: false,
+          source: extra.stageKind === "exam" ? "sbs-exam-stage" : "sbs-training-stage",
+          ...extra,
+          headerText: (headerStrong || headerRow || "").slice(0, 120),
         };
       }
     }
@@ -931,10 +977,14 @@
       if (m) {
         const current = Number(m[1]);
         const total = Number(m[2]);
+        // Ambiguous local counter — only use as max when it looks like a full HIT (≥10).
+        const useAsMaxTasks = total >= 10;
         return {
           current,
-          total,
+          total: useAsMaxTasks ? total : null,
           completed: Math.max(0, current - 1),
+          phase: "unknown",
+          useAsMaxTasks,
           source: "task-of",
           headerText: headerStrong || m[0],
         };
@@ -943,8 +993,10 @@
 
     return {
       current: null,
-      total: 20,
+      total: null,
       completed: null,
+      phase: "unknown",
+      useAsMaxTasks: false,
       source: "unknown",
       headerText: headerStrong || "",
     };
@@ -952,13 +1004,21 @@
 
   function isTrainingPage() {
     const progress = detectTaskProgress();
-    if (progress?.training || String(progress?.source || "").startsWith("sbs-training")) {
-      return true;
-    }
+    if (progress?.phase === "training" || progress?.training) return true;
     const head = textOf(document.body).slice(0, 4000);
     return (
       /You have completed\s+\d+\s*\/\s*\d+\s+training tasks/i.test(head) ||
       /Training stage\s+\d+\s*\/\s*\d+/i.test(head)
+    );
+  }
+
+  function isExamPage() {
+    const progress = detectTaskProgress();
+    if (progress?.phase === "exam" || progress?.exam) return true;
+    const head = textOf(document.body).slice(0, 4000);
+    return (
+      /You have completed\s+\d+\s*\/\s*\d+\s+exam tasks/i.test(head) ||
+      /Exam stage\s+\d+\s*\/\s*\d+/i.test(head)
     );
   }
 
@@ -1175,6 +1235,8 @@
     const progress = detectTaskProgress();
     const { imgA, imgB } = getGeneratedImageElements();
     const feedback = readTrainingFeedback();
+    const training = isTrainingPage();
+    const exam = isExamPage();
     return {
       ok: true,
       isAnnotationPage: annotation,
@@ -1186,7 +1248,9 @@
       timerText: timer.text || "",
       remainingMs: timer.remainingMs || 0,
       progress,
-      training: isTrainingPage(),
+      training,
+      exam,
+      phase: progress?.phase || (training ? "training" : exam ? "exam" : "unknown"),
       feedback,
       fingerprint: annotation ? taskFingerprint() : null,
       imagesPresent: Boolean(imgA && imgB),

@@ -97,12 +97,15 @@ function withEvalSuffix(prompt) {
 }
 
 function syncMaxTasksFromProgress(progress) {
-  if (!progress || !Number.isFinite(progress.total) || progress.total <= 0) return;
-  // Training is often 40; production HIT is 20. Prefer the larger live total.
+  // Only adopt overall batch totals from the website
+  // (HIT 20 / training 40 / exam 30). Ignore stage-local "task X of Y".
+  if (!progress?.useAsMaxTasks) return;
+  if (!Number.isFinite(progress.total) || progress.total <= 0) return;
   const next = Math.max(1, Math.floor(progress.total));
   if (next !== state.maxTasks) {
     state.maxTasks = next;
-    log(`HIT/training size set to ${state.maxTasks} (from page progress)`);
+    const phase = progress.phase || progress.source || "page";
+    log(`Batch size set to ${state.maxTasks} from website (${phase})`);
   }
 }
 
