@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.49";
+  const BUILD = "0.2.51";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -1002,32 +1002,38 @@
     );
   }
 
+  function isVisibleEl(el) {
+    if (!(el instanceof HTMLElement)) return false;
+    if (el.offsetParent !== null) return true;
+    const style = getComputedStyle(el);
+    return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
+  }
+
   /**
-   * Busy = ChatGPT is generating right now. Only trust live UI controls, never
-   * page text or CSS class names: previous prompts/replies in the same chat
-   * often contain "Thinking"/"Reasoning", and finished replies keep
-   * reasoning-related classes, which used to make an idle chat look busy forever.
+   * Busy = ChatGPT is generating right now. Prefer live UI controls over page
+   * text: prior turns often contain "Thinking"/"Reasoning" forever.
    */
   function isChatgptBusy() {
     const scope = findComposerForm() || document;
     const stopBtn =
       scope.querySelector('[data-testid="stop-button"]') ||
       document.querySelector('[data-testid="stop-button"]') ||
-      scope.querySelector(
-        'button[aria-label*="Stop generating" i], button[aria-label*="Stop streaming" i]'
+      document.querySelector(
+        'button[aria-label*="Stop generating" i], button[aria-label*="Stop streaming" i], button[aria-label*="Stop response" i]'
       );
-    if (stopBtn) return { busy: true, reason: "streaming" };
+    if (stopBtn && isVisibleEl(stopBtn)) return { busy: true, reason: "streaming" };
 
-    // Current builds may drop the testid. A visible "Stop…" control inside the
-    // composer form is the generate/think stop button (dictation excluded).
+    // Current builds may drop the testid. A visible "Stop…" control near the
+    // composer (dictation excluded) means generate/think is active.
     const form = findComposerForm();
-    if (form) {
-      const composerStop = [...form.querySelectorAll("button")].find((b) => {
-        const label = `${b.getAttribute("aria-label") || ""} ${b.getAttribute("data-testid") || ""}`;
+    const stopRoots = [form, document.querySelector("main"), document].filter(Boolean);
+    for (const root of stopRoots) {
+      const composerStop = [...root.querySelectorAll("button")].find((b) => {
+        const label = `${b.getAttribute("aria-label") || ""} ${b.getAttribute("data-testid") || ""} ${b.textContent || ""}`;
         return (
           /\bstop\b/i.test(label) &&
-          !/dictat|record|voice|microphone|share/i.test(label) &&
-          b.offsetParent !== null
+          !/dictat|record|voice|microphone|share|scroll/i.test(label) &&
+          isVisibleEl(b)
         );
       });
       if (composerStop) return { busy: true, reason: "streaming" };
@@ -1039,12 +1045,60 @@
       const live =
         turn.matches('[aria-busy="true"]') ||
         turn.querySelector(
-          '[aria-busy="true"], .result-streaming, .streaming-animation, button[aria-label^="Thinking" i], [aria-label^="Thinking" i][role="status"]'
+          '[aria-busy="true"], .result-streaming, .streaming-animation, button[aria-label^="Thinking" i], [aria-label^="Thinking" i][role="status"], [data-testid*="thinking" i], [data-testid*="streaming" i]'
         );
       if (live) return { busy: true, reason: "thinking" };
+
+      // Tool / file analysis progress chips often sit inside the newest turn.
+      const toolBusy = [...turn.querySelectorAll("[aria-label], [data-testid], [role='status']")].some(
+        (el) => {
+          if (!isVisibleEl(el)) return false;
+          const label = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("data-testid") || ""} ${el.textContent || ""}`;
+          return /\b(thinking|reasoning|analy[sz]ing|working|searching|reading|running|using|looking)\b/i.test(
+            label
+          );
+        }
+      );
+      if (toolBusy) return { busy: true, reason: "thinking" };
     }
 
     return { busy: false, reason: null };
+  }
+
+  /**
+   * Status/ack bubbles before the real Winner/Confidence answer (common with
+   * ZIP/tool turns). Never treat these as a finished reply.
+   */
+  function isInterimAck(text) {
+    const t = String(text || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!t) return true;
+    if (/Winner\s*:/i.test(t) && /Confidence\s*:/i.test(t)) return false;
+    // Locale prefix only / short status.
+    if (/^(O\s+)?ChatGPT\s*(disse|said)\s*:?\s*/i.test(t) && t.length < 220) {
+      const body = t.replace(/^(O\s+)?ChatGPT\s*(disse|said)\s*:?\s*/i, "").trim();
+      if (
+        !body ||
+        /^(i('ll| will)|let me|i am going to|i'm going to|vou|deixa|ok[,.]?\s|sure[,.]?\s)/i.test(
+          body
+        ) ||
+        /\b(compare|check|analy[sz]e|look|inspect|open|read|extract).{0,40}\b(zip|file|image|attachment)/i.test(
+          body
+        )
+      ) {
+        return true;
+      }
+    }
+    if (
+      /^(i('ll| will)|let me|i am going to|i'm going to)\b.{0,80}\b(compare|check|analy[sz]e|look|inspect|open|read)/i.test(
+        t
+      ) &&
+      t.length < 280
+    ) {
+      return true;
+    }
+    return false;
   }
 
   const ASSISTANT_SELECTORS = [
@@ -1107,8 +1161,9 @@
   // is thinking, the new assistant bubble already holds thinking/summary text
   // that can sit unchanged for seconds; returning that caused parse failures.
   const DEFAULT_EXPECT = ["Winner\\s*:", "Confidence\\s*:"];
-  // Without the expected answer, only give up after this much idle stability.
-  const UNEXPECTED_STABLE_MS = 45000;
+  // Incomplete (no Winner/Confidence) must NOT be accepted as success — keep
+  // waiting. Only after this long with no busy + no answer do we fail soft.
+  const UNEXPECTED_STABLE_MS = 90 * 1000;
   // Early answer: hold the same Winner+Confidence this long before accepting,
   // so a token still streaming ("Confidence: Extra" -> "Extra High") settles.
   const EARLY_ANSWER_HOLD_MS = 1200;
@@ -1212,17 +1267,16 @@
       if (now > idleDeadline) break;
 
       if (fresh && text.length > 0) {
-        const complete = looksComplete(text);
-        // Tiny stubs ("Sorry…", errors) used to pass the incomplete-stable path
-        // after ~45s (e.g. 25 chars) and then fail parse. Require a real answer
-        // block, or a longer analysis body before accepting without Winner lines.
-        const longEnough = complete ? text.length > 20 : text.length >= 120;
-        if (!longEnough) {
+        // Status bubbles ("I'll compare the ZIP…") are not finished answers.
+        if (isInterimAck(text) || !looksComplete(text)) {
+          if (isInterimAck(text)) sawThinking = true;
+          // Keep waiting for Winner/Confidence; do not accept incomplete text.
           if (text === stableText) {
             if (now - stableSince >= UNEXPECTED_STABLE_MS) {
               const again = isChatgptBusy();
-              if (again.busy) {
+              if (again.busy || isInterimAck(text)) {
                 idleDeadline = Math.min(hardDeadline, Date.now() + timeoutMs);
+                stableSince = now; // extend while ack sits during tool use
                 await sleep(700);
                 continue;
               }
@@ -1236,19 +1290,22 @@
                 sawThinking,
                 lastBusyReason,
                 complete: false,
+                interim: isInterimAck(text),
               };
             }
           } else {
             stableText = text;
             stableSince = now;
+            // Growing incomplete text means the model is still working.
+            idleDeadline = Math.min(hardDeadline, now + timeoutMs);
           }
           await sleep(500);
           continue;
         }
 
+        // Complete answer present (Winner + Confidence). Settle briefly.
         if (text === stableText) {
-          const needMs = complete ? 2500 : UNEXPECTED_STABLE_MS;
-          if (now - stableSince >= needMs) {
+          if (now - stableSince >= 2500) {
             const again = isChatgptBusy();
             if (again.busy) {
               idleDeadline = Math.min(hardDeadline, Date.now() + timeoutMs);
@@ -1263,7 +1320,7 @@
               sawStreaming,
               sawThinking,
               lastBusyReason,
-              complete,
+              complete: true,
             };
           }
         } else {

@@ -20,7 +20,7 @@ Switch in the side panel (also auto-detected from the open annotation page):
 Side-panel switch (persisted):
 
 - **Files** (default): capture/attach image bytes to ChatGPT (original quality; subject to ChatGPT upload limits).
-- **Links**: capture images → rehost via **GitHub Raw** (`raw.githubusercontent.com` / `rio-15/mindrift-images`) → paste `Reference N` / `Image 1` / `Image 2` URLs + prompt into ChatGPT. Paste a GitHub PAT (`public_repo`) in the side panel once; it is stored locally, not in the repo.
+- **Links**: capture images → rehost via **GitHub Raw** (`raw.githubusercontent.com` / `rio-15/mindrift-images`) → paste `Reference N` / `Image 1` / `Image 2` URLs + prompt into ChatGPT (built-in PAT).
 
 ## Workflow
 

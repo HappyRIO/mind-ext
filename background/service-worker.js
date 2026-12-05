@@ -74,7 +74,6 @@ function publicState() {
     taskTypeLabel: TASK_TYPE_LABELS[state.taskType] || state.taskType,
     imageInput: state.imageInput,
     imageInputLabel: IMAGE_INPUT_LABELS[state.imageInput] || state.imageInput,
-    githubTokenSet: Boolean(state.githubToken),
     running: state.running,
     phase: state.phase,
     status: state.status,
@@ -2209,7 +2208,7 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
   if (!sent?.ok) throw new Error(sent?.reason || "send failed");
 
   setPhase("wait_reply", "Waiting for ChatGPT (thinking/streaming)…");
-  const reply = await sendToTab(
+  let reply = await sendToTab(
     gptId,
     "CHATGPT_WAIT_REPLY",
     {
@@ -2229,20 +2228,57 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
       .trim()
       .slice(0, 160);
     if (preview) log(`Unusable reply preview: ${preview}`, "warn");
-    // Half-auto / auto: one automatic re-paste+send for short/incomplete stubs.
-    if (state.mode !== MODES.STEP && (state.parseAttempts || 0) < 1) {
+
+    // Incomplete / interim bubbles mean the model is still working — wait more
+    // instead of re-copying images from the annotation site.
+    if (
+      state.mode !== MODES.STEP &&
+      (state.parseAttempts || 0) < 1 &&
+      (reply?.interim || /no Winner\/Confidence/i.test(reply?.reason || ""))
+    ) {
+      state.parseAttempts = 1;
+      log(
+        `ChatGPT reply unfinished (${reply?.reason || "incomplete"}) — waiting longer (no re-paste)…`,
+        "warn"
+      );
+      setPhase("wait_reply", "Still waiting for Winner/Confidence…");
+      const more = await sendToTab(
+        gptId,
+        "CHATGPT_WAIT_REPLY",
+        {
+          previousCount: before?.messageCount ?? 0,
+          timeoutMs: CHAT_REPLY_TIMEOUT_MS,
+          hardTimeoutMs: CHAT_REPLY_HARD_TIMEOUT_MS,
+        },
+        {
+          retries: 1,
+          timeoutMs: Math.max(CHAT_REPLY_HARD_TIMEOUT_MS + 15000, 120000),
+          injectTimeoutMs: 20000,
+        }
+      );
+      if (more?.ok) {
+        reply = more;
+      } else {
+        throw new Error(
+          `${more?.reason || reply?.reason || "no reply"}` +
+            (more?.sawThinking || reply?.sawThinking ? " [saw Thinking]" : "") +
+            (more?.sawStreaming || reply?.sawStreaming ? " [saw streaming]" : "")
+        );
+      }
+    } else if (state.mode !== MODES.STEP && (state.parseAttempts || 0) < 1) {
       state.parseAttempts = 1;
       log(
         `ChatGPT reply unusable (${reply?.reason || "no reply"}) — auto-retry paste+send once…`,
         "warn"
       );
       return runOneTask({ preserveParseAttempts: true });
+    } else {
+      throw new Error(
+        `${reply?.reason || "no reply"}` +
+          (reply?.sawThinking ? " [saw Thinking]" : "") +
+          (reply?.sawStreaming ? " [saw streaming]" : "")
+      );
     }
-    throw new Error(
-      `${reply?.reason || "no reply"}` +
-        (reply?.sawThinking ? " [saw Thinking]" : "") +
-        (reply?.sawStreaming ? " [saw streaming]" : "")
-    );
   }
   state.lastReply = reply.text;
   log(
@@ -2267,21 +2303,61 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
     log(`Parse failed: ${parsed.reason}`, "warn");
     if (preview) log(`Reply preview: ${preview}`, "warn");
 
-    if (state.mode !== MODES.STEP && (state.parseAttempts || 0) < 1) {
+    // Never re-paste while ChatGPT may still be expanding an interim ack.
+    const looksInterim =
+      reply.interim ||
+      reply.stillGenerating ||
+      /^(O\s+)?ChatGPT\s*(disse|said)/i.test(preview) ||
+      /\b(i('ll| will)|let me).{0,80}\b(compare|check|analy)/i.test(preview);
+
+    if (state.mode !== MODES.STEP && (state.parseAttempts || 0) < 1 && looksInterim) {
       state.parseAttempts = 1;
-      log("Auto-retrying ChatGPT paste+send after unreadable reply…", "warn");
-      return runOneTask({ preserveParseAttempts: true });
+      log(
+        "Parsed interim/status bubble — waiting for final Winner/Confidence (no re-paste)…",
+        "warn"
+      );
+      setPhase("wait_reply", "Waiting for final ChatGPT answer…");
+      const more = await sendToTab(
+        gptId,
+        "CHATGPT_WAIT_REPLY",
+        {
+          previousCount: before?.messageCount ?? 0,
+          timeoutMs: CHAT_REPLY_TIMEOUT_MS,
+          hardTimeoutMs: CHAT_REPLY_HARD_TIMEOUT_MS,
+        },
+        {
+          retries: 1,
+          timeoutMs: Math.max(CHAT_REPLY_HARD_TIMEOUT_MS + 15000, 120000),
+          injectTimeoutMs: 20000,
+        }
+      );
+      if (more?.ok) {
+        state.lastReply = more.text;
+        reply = more;
+        parsed = parseEvaluationReply(more.text);
+        state.lastParse = parsed;
+      }
     }
 
-    state.parseAttempts = (state.parseAttempts || 0) + 1;
-    setPhase("confirm_retry_parse", "Could not parse reply. Retry chat or Stop.");
-    const action = await waitForConfirm("parse_fail", { reason: parsed.reason, reply: reply.text });
-    if (action === "retry") {
-      state.parseAttempts = 0;
-      // Re-paste and resend once more automatically after confirm retry
-      return runOneTask();
+    if (!parsed.ok) {
+      if (state.mode !== MODES.STEP && (state.parseAttempts || 0) < 1) {
+        state.parseAttempts = 1;
+        log("Auto-retrying ChatGPT paste+send after unreadable reply…", "warn");
+        return runOneTask({ preserveParseAttempts: true });
+      }
+
+      state.parseAttempts = (state.parseAttempts || 0) + 1;
+      setPhase("confirm_retry_parse", "Could not parse reply. Retry chat or Stop.");
+      const action = await waitForConfirm("parse_fail", {
+        reason: parsed.reason,
+        reply: reply.text,
+      });
+      if (action === "retry") {
+        state.parseAttempts = 0;
+        return runOneTask();
+      }
+      throw new Error("Stopped after unreadable ChatGPT reply");
     }
-    throw new Error("Stopped after unreadable ChatGPT reply");
   }
   state.parseAttempts = 0;
 
@@ -2752,14 +2828,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           log(`Task type set to ${TASK_TYPE_LABELS[state.taskType] || state.taskType}`);
           emit();
         }
-        return publicState();
-      }
-      case MSG.SET_GITHUB_TOKEN: {
-        const token = String(payload?.token || "").trim();
-        state.githubToken = token;
-        await chrome.storage.local.set({ [STORAGE_GITHUB_TOKEN]: token });
-        log(token ? "GitHub token saved for Links rehost" : "GitHub token cleared");
-        emit();
         return publicState();
       }
       case MSG.SET_IMAGE_INPUT: {
