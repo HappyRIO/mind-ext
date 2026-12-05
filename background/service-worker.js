@@ -7,12 +7,12 @@ import {
   IMAGE_INPUT,
   DEFAULT_IMAGE_INPUT,
   IMAGE_INPUT_LABELS,
-  LITTERBOX_UPLOAD_URL,
-  LITTERBOX_EXPIRATION,
-  CATBOX_UPLOAD_URL,
-  IMGBB_UPLOAD_URL,
-  IMGBB_API_KEY,
-  IMGBB_EXPIRATION_SEC,
+  R2_BUCKET,
+  R2_PUBLIC_BASE_URL,
+  R2_ACCESS_KEY_ID,
+  R2_SECRET_ACCESS_KEY,
+  R2_S3_ENDPOINT,
+  R2_REGION,
   MAX_TASKS_PER_HIT,
   IMAGE_LOAD_MIN_MS,
   IMAGE_LOAD_MAX_MS,
@@ -805,7 +805,7 @@ function base64ToBlob(base64, mime = "image/png") {
   return new Blob([bytes], { type: mime || "image/png" });
 }
 
-/** Keep host error logs readable (Litterbox often returns HTML 500 pages). */
+/** Keep host error logs readable (hosts sometimes return HTML error pages). */
 function shortHostError(text, fallback = "upload failed") {
   const raw = String(text || "").replace(/\s+/g, " ").trim();
   if (!raw) return fallback;
@@ -816,14 +816,132 @@ function shortHostError(text, fallback = "upload failed") {
   return raw.slice(0, 160);
 }
 
+function toHex(buf) {
+  return [...new Uint8Array(buf)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function sha256Hex(data) {
+  const bytes =
+    typeof data === "string" ? new TextEncoder().encode(data) : data;
+  return toHex(await crypto.subtle.digest("SHA-256", bytes));
+}
+
+async function hmacSha256(key, data) {
+  const enc = new TextEncoder();
+  const keyBytes = typeof key === "string" ? enc.encode(key) : key;
+  const dataBytes = typeof data === "string" ? enc.encode(data) : data;
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  return new Uint8Array(
+    await crypto.subtle.sign("HMAC", cryptoKey, dataBytes)
+  );
+}
+
+async function awsSignatureKey(secret, dateStamp, region, service) {
+  const kDate = await hmacSha256(`AWS4${secret}`, dateStamp);
+  const kRegion = await hmacSha256(kDate, region);
+  const kService = await hmacSha256(kRegion, service);
+  return hmacSha256(kService, "aws4_request");
+}
+
+/**
+ * PUT object to Cloudflare R2 via S3-compatible SigV4, return public r2.dev URL.
+ */
+async function uploadViaR2(file, safeName) {
+  const accessKey = String(R2_ACCESS_KEY_ID || "").trim();
+  const secretKey = String(R2_SECRET_ACCESS_KEY || "").trim();
+  const bucket = String(R2_BUCKET || "").trim();
+  const endpoint = String(R2_S3_ENDPOINT || "").replace(/\/$/, "");
+  const publicBase = String(R2_PUBLIC_BASE_URL || "").replace(/\/$/, "");
+  if (!accessKey || !secretKey || !bucket || !endpoint || !publicBase) {
+    throw new Error("R2 credentials incomplete");
+  }
+
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  const dateStamp = amzDate.slice(0, 8);
+  const region = R2_REGION || "auto";
+  const service = "s3";
+  const key = `hits/${dateStamp}/${Date.now()}-${Math.random()
+    .toString(36)
+    .slice(2, 8)}-${safeName}`;
+  const contentType = file.type || "image/png";
+  const body = new Uint8Array(await file.arrayBuffer());
+  const payloadHash = await sha256Hex(body);
+
+  const host = new URL(endpoint).host;
+  // Path-style S3 URI: /bucket/key (encode each key segment)
+  const canonicalUri =
+    `/${encodeURIComponent(bucket)}/` +
+    key
+      .split("/")
+      .map((part) => encodeURIComponent(part))
+      .join("/");
+  const canonicalHeaders = [
+    `content-type:${contentType}`,
+    `host:${host}`,
+    `x-amz-content-sha256:${payloadHash}`,
+    `x-amz-date:${amzDate}`,
+    "",
+  ].join("\n");
+  const signedHeaders = "content-type;host;x-amz-content-sha256;x-amz-date";
+  const canonicalRequest = [
+    "PUT",
+    canonicalUri,
+    "",
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join("\n");
+
+  const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzDate,
+    credentialScope,
+    await sha256Hex(canonicalRequest),
+  ].join("\n");
+
+  const signingKey = await awsSignatureKey(
+    secretKey,
+    dateStamp,
+    region,
+    service
+  );
+  const signature = toHex(await hmacSha256(signingKey, stringToSign));
+  const authorization =
+    `AWS4-HMAC-SHA256 Credential=${accessKey}/${credentialScope}, ` +
+    `SignedHeaders=${signedHeaders}, Signature=${signature}`;
+
+  const res = await fetch(`${endpoint}/${bucket}/${key}`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": contentType,
+      "x-amz-content-sha256": payloadHash,
+      "x-amz-date": amzDate,
+      Authorization: authorization,
+    },
+    body,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(shortHostError(text, `HTTP ${res.status}`));
+  }
+
+  const url = `${publicBase}/${key}`;
+  return { url, host: "r2" };
+}
+
 async function ensureRehostUploadRules() {
-  // Extension fetch sends Origin: chrome-extension://… which Litterbox/Catbox
-  // often reject. Strip it so uploads look like anonymous multipart posts.
-  const hosts = [
-    { id: 9101, filter: "||litterbox.catbox.moe^" },
-    { id: 9102, filter: "||catbox.moe^" },
-    { id: 9103, filter: "||api.imgbb.com^" },
-  ];
+  // Strip extension Origin/Referer on R2 S3 uploads.
+  const hosts = [{ id: 9100, filter: "||r2.cloudflarestorage.com^" }];
   const rules = hosts.map(({ id, filter }) => ({
     id,
     priority: 2,
@@ -841,7 +959,7 @@ async function ensureRehostUploadRules() {
   }));
   try {
     await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: hosts.map((h) => h.id),
+      removeRuleIds: [9100, 9101, 9102, 9103],
       addRules: rules,
     });
   } catch (err) {
@@ -849,72 +967,7 @@ async function ensureRehostUploadRules() {
   }
 }
 
-async function postMultipartUpload(url, form) {
-  const res = await fetch(url, { method: "POST", body: form });
-  const text = (await res.text()).trim();
-  return { res, text };
-}
-
-async function uploadViaLitterbox(file, safeName) {
-  const form = new FormData();
-  form.append("reqtype", "fileupload");
-  form.append("time", LITTERBOX_EXPIRATION);
-  form.append("fileToUpload", file, safeName);
-  const { res, text } = await postMultipartUpload(LITTERBOX_UPLOAD_URL, form);
-  if (!res.ok) throw new Error(shortHostError(text, `HTTP ${res.status}`));
-  if (!/^https?:\/\//i.test(text)) {
-    throw new Error(shortHostError(text, "Litterbox missing public URL"));
-  }
-  return { url: text, host: "litterbox" };
-}
-
-async function uploadViaCatbox(file, safeName) {
-  const form = new FormData();
-  form.append("reqtype", "fileupload");
-  form.append("fileToUpload", file, safeName);
-  const { res, text } = await postMultipartUpload(CATBOX_UPLOAD_URL, form);
-  if (!res.ok) throw new Error(shortHostError(text, `HTTP ${res.status}`));
-  if (!/^https?:\/\//i.test(text)) {
-    throw new Error(shortHostError(text, "Catbox missing public URL"));
-  }
-  return { url: text, host: "catbox" };
-}
-
-async function uploadViaImgbb(base64, safeName) {
-  const key = String(IMGBB_API_KEY || "").trim();
-  if (!key) throw new Error("ImgBB API key missing");
-  let b64 = String(base64 || "");
-  if (b64.includes(",")) b64 = b64.split(",").pop();
-  const qs = new URLSearchParams({
-    key,
-    expiration: String(IMGBB_EXPIRATION_SEC),
-  });
-  const body = new URLSearchParams();
-  body.set("image", b64);
-  body.set("name", safeName);
-  const res = await fetch(`${IMGBB_UPLOAD_URL}?${qs.toString()}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: body.toString(),
-  });
-  const json = await res.json().catch(() => null);
-  if (!res.ok || !json?.success) {
-    throw new Error(
-      shortHostError(
-        json?.error?.message || json?.status_txt || `HTTP ${res.status}`,
-        "ImgBB upload failed"
-      )
-    );
-  }
-  const url =
-    json?.data?.image?.url || json?.data?.url || json?.data?.display_url || "";
-  if (!/^https?:\/\//i.test(url)) throw new Error("ImgBB missing public URL");
-  return { url, host: "imgbb" };
-}
-
-/**
- * Try Litterbox → Catbox → ImgBB until one returns a public https URL.
- */
+/** Upload to Cloudflare R2 and return a public https URL. */
 async function uploadImageForLinks({ base64, mime, filename }) {
   let b64 = String(base64 || "");
   if (b64.includes(",")) b64 = b64.split(",").pop();
@@ -923,29 +976,14 @@ async function uploadImageForLinks({ base64, mime, filename }) {
   const safeName = String(filename || "image.png").replace(/[^\w.-]+/g, "_");
   const blob = base64ToBlob(b64, mime || "image/png");
   const file = new File([blob], safeName, { type: mime || "image/png" });
-  const errors = [];
-
-  const attempts = [
-    ["litterbox", () => uploadViaLitterbox(file, safeName)],
-    ["catbox", () => uploadViaCatbox(file, safeName)],
-    ["imgbb", () => uploadViaImgbb(b64, safeName)],
-  ];
-
-  for (const [host, run] of attempts) {
-    assertRunning();
-    try {
-      return await run();
-    } catch (err) {
-      const msg = shortHostError(err?.message || err, `${host} failed`);
-      errors.push(`${host}: ${msg}`);
-      log(`Rehost via ${host} failed (${safeName}): ${msg}`, "warn");
-      await sleep(300);
-    }
+  assertRunning();
+  try {
+    return await uploadViaR2(file, safeName);
+  } catch (err) {
+    const msg = shortHostError(err?.message || err, "R2 upload failed");
+    log(`Rehost via R2 failed (${safeName}): ${msg}`, "warn");
+    throw new Error(`R2 rehost failed for ${safeName} — ${msg}`);
   }
-
-  throw new Error(
-    `All rehost uploads failed for ${safeName} — ${errors.join(" | ")}`
-  );
 }
 
 /**
@@ -963,7 +1001,7 @@ async function buildRehostedLinkPayload(extract, annotationTabId) {
     const img = images[i];
     setPhase(
       "fetch_images",
-      `Rehosting image ${i + 1}/${images.length} (Litterbox/Catbox/ImgBB)…`
+      `Rehosting image ${i + 1}/${images.length} (R2)…`
     );
     log(`Rehosting ${i + 1}/${images.length} (${img.filename})…`);
     const uploaded = await uploadImageForLinks(img);

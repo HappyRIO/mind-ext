@@ -24,7 +24,7 @@ export const TASK_TYPE_LABELS = {
 /**
  * How images are given to ChatGPT.
  * - files: attach captured image bytes (original quality; hits upload limits)
- * - links: capture → rehost (Litterbox → Catbox → ImgBB) → paste public https URLs
+ * - links: capture → rehost on Cloudflare R2 → paste public https URLs
  */
 export const IMAGE_INPUT = {
   FILES: "files",
@@ -38,17 +38,19 @@ export const IMAGE_INPUT_LABELS = {
   [IMAGE_INPUT.LINKS]: "Links",
 };
 
-/** Litterbox (Catbox temp host) — https://litterbox.catbox.moe/ */
-export const LITTERBOX_UPLOAD_URL =
-  "https://litterbox.catbox.moe/resources/internals/api.php";
-/** Allowed: 1h | 12h | 24h | 72h */
-export const LITTERBOX_EXPIRATION = "1h";
-/** Permanent Catbox anonymous upload — https://catbox.moe/ */
-export const CATBOX_UPLOAD_URL = "https://catbox.moe/user/api.php";
-/** ImgBB fallback (used if Litterbox/Catbox reject the extension). */
-export const IMGBB_UPLOAD_URL = "https://api.imgbb.com/1/upload";
-export const IMGBB_API_KEY = "7cd57ba4c7bd120850dc0d745a7d612b";
-export const IMGBB_EXPIRATION_SEC = 60 * 60;
+/**
+ * Cloudflare R2 (Links rehost).
+ * Public reads via r2.dev; uploads via S3-compatible API (SigV4).
+ */
+export const R2_ACCOUNT_ID = "e13da274347cce93d8d0c882f06bc400";
+export const R2_BUCKET = "mindrift-images";
+export const R2_PUBLIC_BASE_URL =
+  "https://pub-e9242473ee1242aea5c53a8ff8bfff50.r2.dev";
+export const R2_ACCESS_KEY_ID = "bbd6800d916d8a96f53ea2a716375e12";
+export const R2_SECRET_ACCESS_KEY =
+  "94b16195cab330704fbbf0539ce70207ec91a7446de6d36ab87b20b87fb2c0b7";
+export const R2_S3_ENDPOINT = `https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
+export const R2_REGION = "auto";
 
 export const MAX_TASKS_PER_HIT = 20;
 
