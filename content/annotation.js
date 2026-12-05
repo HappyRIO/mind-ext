@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.59";
+  const BUILD = "0.2.60";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -742,7 +742,11 @@
     }
     const choice = which === "B" ? "B" : "A";
     const kind = detectTaskKind();
-    if (kind === TASK_KINDS.SBS) return { ...clickSbsPick(choice), fingerprint: match.fingerprint };
+    if (kind === TASK_KINDS.SBS) {
+      // Must await — spreading the Promise dropped ok/selected and always failed select.
+      const picked = await clickSbsPick(choice);
+      return { ...picked, fingerprint: match.fingerprint };
+    }
     return { ...clickMetaPanel(choice), fingerprint: match.fingerprint };
   }
 
