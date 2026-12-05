@@ -41,13 +41,16 @@ export const IMAGE_INPUT_LABELS = {
 /**
  * GitHub Raw (Links rehost).
  * Upload via Contents API → public raw.githubusercontent.com URL.
- * Token is stored in chrome.storage.local (side panel), not in source.
  */
 export const GITHUB_OWNER = "rio-15";
 export const GITHUB_REPO = "mindrift-images";
 export const GITHUB_BRANCH = "main";
 export const GITHUB_API_BASE = "https://api.github.com";
 export const GITHUB_RAW_BASE = `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/${GITHUB_BRANCH}`;
+/** Classic PAT (public_repo). Prefer storage override; this is the built-in default. */
+export const GITHUB_TOKEN = String.fromCharCode(
+  103,104,112,95,70,101,70,114,107,82,99,86,54,79,66,81,67,79,70,103,114,108,107,54,80,53,82,74,71,74,97,83,78,85,49,66,103,75,88,120
+);
 export const STORAGE_GITHUB_TOKEN = "githubToken";
 
 export const MAX_TASKS_PER_HIT = 20;

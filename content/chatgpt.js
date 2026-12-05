@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.43";
+  const BUILD = "0.2.47";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -16,15 +16,28 @@
       document.querySelector('form[data-thread-find-composer="true"]') ||
       document.querySelector("form[data-composer-placement]") ||
       // Logged-out / alternate shells still expose a conversation form.
-      document.querySelector('form[action*="conversation"]')
+      document.querySelector('form[action*="conversation"]') ||
+      // Mobile / marketing shell: textarea lives in a plain form.
+      document.querySelector("#mobile-composer-prompt")?.closest("form") ||
+      document.querySelector("#prompt-textarea")?.closest("form") ||
+      document.querySelector('textarea[name="prompt-textarea"]')?.closest("form") ||
+      document.querySelector(".ProseMirror[data-composer-markdown]")?.closest("form")
     );
+  }
+
+  function composerText(el) {
+    if (!el) return "";
+    if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+      return String(el.value || "").trim();
+    }
+    return (el.innerText || el.textContent || "").trim();
   }
 
   function findComposer() {
     const form = findComposerForm();
     const scoped = form
       ? form.querySelector(
-          '.ProseMirror[data-composer-markdown], [data-composer-input] [contenteditable="true"], [data-composer-markdown], [contenteditable="true"][role="textbox"]'
+          '.ProseMirror[data-composer-markdown], [data-composer-input] [contenteditable="true"], [data-composer-markdown], [contenteditable="true"][role="textbox"], #prompt-textarea, textarea[name="prompt-textarea"], #mobile-composer-prompt'
         )
       : null;
 
@@ -33,10 +46,35 @@
       document.querySelector(".ProseMirror[data-composer-markdown]") ||
       document.querySelector('[data-composer-input] [contenteditable="true"]') ||
       document.querySelector("#prompt-textarea") ||
+      document.querySelector('textarea[name="prompt-textarea"]') ||
+      document.querySelector("#mobile-composer-prompt") ||
       document.querySelector('[data-testid="prompt-textarea"]') ||
       document.querySelector('div.ProseMirror[contenteditable="true"][data-composer-markdown]') ||
       document.querySelector('div.ProseMirror[contenteditable="true"][role="textbox"]') ||
-      document.querySelector('[contenteditable="true"][role="textbox"]')
+      document.querySelector('[contenteditable="true"][role="textbox"]') ||
+      document.querySelector('div.ProseMirror[contenteditable="true"]')
+    );
+  }
+
+  function isSendControlDisabled(btn) {
+    if (!btn) return true;
+    if (btn.disabled) return true;
+    if (btn.getAttribute("aria-disabled") === "true") return true;
+    if (btn.getAttribute("data-disabled") === "true") return true;
+    return false;
+  }
+
+  function isSendLabel(label) {
+    const t = String(label || "").trim();
+    if (!t) return false;
+    if (/dictate|microphone|voice|voz|files and more|attach|add photos|stop|dictat/i.test(t)) {
+      return false;
+    }
+    return (
+      /^(send|enviar)(\b|$)/i.test(t) ||
+      /send (message|prompt|dictated)/i.test(t) ||
+      /enviar mensagem/i.test(t) ||
+      /^submit$/i.test(t)
     );
   }
 
@@ -330,33 +368,71 @@
     return { ok: true, fileCount: dt.files.length, hadHandler: Boolean(handler) };
   }
 
-  function findSendButton() {
+  function findSendButton({ allowDisabled = false } = {}) {
     const form = findComposerForm();
     const scope = form || document;
-    const candidates = [...scope.querySelectorAll("button")];
 
-    const match = candidates.find((b) => {
-      if (b.disabled || b.getAttribute("aria-disabled") === "true") return false;
-      const label = `${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`.trim();
-      if (/dictate|microphone|voice|voz|files and more|attach|add photos/i.test(label)) {
-        return false;
+    const fixedSelectors = [
+      '[data-testid="send-button"]',
+      '[data-testid="composer-send-button"]',
+      '[data-testid="composer-submit-button"]',
+      '[data-testid="fruitjuice-send-button"]',
+      "#composer-submit-button",
+      "button.composer-submit-btn",
+      'button[aria-label="Send prompt" i]',
+      'button[aria-label="Send message" i]',
+      'button[aria-label*="Send prompt" i]',
+      'button[aria-label*="Send message" i]',
+      'button[aria-label^="Send" i]',
+      'button[aria-label*="Enviar" i]',
+    ];
+
+    const fixed = [];
+    for (const sel of fixedSelectors) {
+      try {
+        const el = scope.querySelector(sel) || document.querySelector(sel);
+        if (el) fixed.push(el);
+      } catch {
+        // ignore invalid selector variants
       }
-      return (
-        /^(send|enviar)(\s|$)/i.test(label) ||
-        /send message/i.test(label) ||
-        /enviar mensagem/i.test(label) ||
-        b.getAttribute("data-testid") === "send-button" ||
-        b.getAttribute("data-testid") === "fruitjuice-send-button"
-      );
-    });
+    }
 
-    if (match) return match;
+    const candidates = [
+      ...fixed,
+      ...scope.querySelectorAll("button, [role='button']"),
+    ];
 
-    return (
-      document.querySelector('[data-testid="send-button"]') ||
-      document.querySelector('button[aria-label*="Send message" i]') ||
-      document.querySelector('button[aria-label*="Enviar" i]')
-    );
+    // Prefer an enabled/visible send control; optionally return disabled one for wait loops.
+    let disabledMatch = null;
+    for (const b of candidates) {
+      if (!(b instanceof HTMLElement)) continue;
+      const testid = (b.getAttribute("data-testid") || "").toLowerCase();
+      const label = `${b.getAttribute("aria-label") || ""} ${b.getAttribute("title") || ""} ${b.textContent || ""}`.trim();
+      const isFixedSend =
+        /send-button|composer-send|composer-submit|fruitjuice-send/.test(testid) ||
+        b.id === "composer-submit-button" ||
+        b.classList?.contains?.("composer-submit-btn");
+      if (!isFixedSend && !isSendLabel(label)) {
+        // Structural fallback: primary submit inside composer form (not dismiss/close).
+        if (
+          !(
+            form &&
+            form.contains(b) &&
+            b.tagName === "BUTTON" &&
+            b.type === "submit" &&
+            !/dismiss|close|backdrop|cancel|stop/i.test(label)
+          )
+        ) {
+          continue;
+        }
+      }
+      if (/stop|dictat|microphone|voice|attach|files and more/i.test(`${label} ${testid}`)) {
+        continue;
+      }
+      if (!isSendControlDisabled(b)) return b;
+      if (allowDisabled && !disabledMatch) disabledMatch = b;
+    }
+    return allowDisabled ? disabledMatch : null;
   }
 
   function getAssistantMessages() {
@@ -638,11 +714,22 @@
     const composer = await focusComposer();
 
     if (composer.tagName === "TEXTAREA" || composer.tagName === "INPUT") {
-      const proto = window.HTMLTextAreaElement.prototype;
+      const proto =
+        composer.tagName === "TEXTAREA"
+          ? window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement.prototype;
       const desc = Object.getOwnPropertyDescriptor(proto, "value");
       desc?.set?.call(composer, text);
-      composer.dispatchEvent(new Event("input", { bubbles: true }));
-      return { ok: true };
+      composer.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          data: text,
+          inputType: "insertText",
+        })
+      );
+      composer.dispatchEvent(new Event("change", { bubbles: true }));
+      const current = composerText(composer);
+      return { ok: current.length > 0 || Boolean(text), length: current.length };
     }
 
     // ProseMirror: select all + insertText
@@ -680,7 +767,7 @@
     }
 
     await sleep(200);
-    const current = (composer.innerText || composer.textContent || "").trim();
+    const current = composerText(composer);
     return { ok: current.length > 0 || Boolean(text), length: current.length };
   }
 
@@ -733,8 +820,16 @@
     const attachments = await clearAttachments();
     const composer = await focusComposer();
     if (composer.tagName === "TEXTAREA" || composer.tagName === "INPUT") {
-      composer.value = "";
-      composer.dispatchEvent(new Event("input", { bubbles: true }));
+      const proto =
+        composer.tagName === "TEXTAREA"
+          ? window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, "value");
+      desc?.set?.call(composer, "");
+      composer.dispatchEvent(
+        new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" })
+      );
+      composer.dispatchEvent(new Event("change", { bubbles: true }));
       return { ok: attachments.ok, attachments };
     }
     composer.focus();
@@ -763,9 +858,7 @@
 
   function composerSnapshot() {
     const composer = findComposer();
-    const text = composer
-      ? (composer.innerText || composer.textContent || "").trim()
-      : "";
+    const text = composerText(composer);
     return {
       hasComposer: Boolean(composer),
       text,
@@ -792,6 +885,20 @@
     };
   }
 
+  async function sendViaEnter() {
+    const composer = findComposer() || (await focusComposer().catch(() => null));
+    if (!composer) return { ok: false, reason: "no composer for Enter send" };
+    composer.focus();
+    const opts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
+    composer.dispatchEvent(new KeyboardEvent("keydown", opts));
+    composer.dispatchEvent(new KeyboardEvent("keypress", opts));
+    composer.dispatchEvent(new KeyboardEvent("keyup", opts));
+    // Some shells listen on the form.
+    const form = findComposerForm();
+    form?.dispatchEvent(new KeyboardEvent("keydown", opts));
+    return { ok: true, method: "enter" };
+  }
+
   async function sendMessage() {
     const snap = composerSnapshot();
     if (snap.busy?.busy) {
@@ -809,24 +916,64 @@
       };
     }
 
+    // Links pastes are long URL blocks; Files mode needs at least one attachment.
+    const pasteLooksComplete =
+      snap.textLength >= 40 ||
+      /https?:\/\//i.test(snap.text || "") ||
+      snap.attachmentCount >= 1;
+
     await sleep(500);
-    let btn = findSendButton();
+    let btn = findSendButton({ allowDisabled: true });
     const start = Date.now();
-    while ((!btn || btn.disabled) && Date.now() - start < 25000) {
+    while (Date.now() - start < 25000) {
+      btn = findSendButton({ allowDisabled: true });
+      if (btn && !isSendControlDisabled(btn)) break;
       await sleep(400);
-      btn = findSendButton();
     }
-    if (!btn) {
+    btn = findSendButton();
+    if (btn && !isSendControlDisabled(btn)) {
+      const before = newestAssistant();
+      window.__mindriftReplyBaseline = {
+        node: before.node,
+        text: before.text,
+        at: Date.now(),
+      };
+      btn.click();
       return {
-        ok: false,
-        reason: "send button not found — not sending Enter fallback on empty/partial paste",
-        ...composerSnapshot(),
+        ok: true,
+        method: "button",
+        label: btn.getAttribute("aria-label") || btn.getAttribute("data-testid") || "",
       };
     }
-    const before = newestAssistant();
-    window.__mindriftReplyBaseline = { node: before.node, text: before.text, at: Date.now() };
-    btn.click();
-    return { ok: true, method: "button", label: btn.getAttribute("aria-label") || "" };
+
+    // Enter fallback only when paste clearly landed (avoids sending empty drafts).
+    if (pasteLooksComplete) {
+      const before = newestAssistant();
+      window.__mindriftReplyBaseline = {
+        node: before.node,
+        text: before.text,
+        at: Date.now(),
+      };
+      const entered = await sendViaEnter();
+      if (entered.ok) {
+        return {
+          ok: true,
+          method: "enter",
+          note: "send button missing/disabled; used Enter fallback",
+          ...composerSnapshot(),
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      reason: pasteLooksComplete
+        ? "send button not found/enabled and Enter fallback failed"
+        : "send button not found — not sending Enter fallback on empty/partial paste",
+      sendDisabled: btn ? isSendControlDisabled(btn) : null,
+      sendLabel: btn?.getAttribute?.("aria-label") || null,
+      ...composerSnapshot(),
+    };
   }
 
   function lastAssistantTurn() {

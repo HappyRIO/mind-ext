@@ -12,6 +12,7 @@ import {
   GITHUB_BRANCH,
   GITHUB_API_BASE,
   GITHUB_RAW_BASE,
+  GITHUB_TOKEN,
   STORAGE_GITHUB_TOKEN,
   MAX_TASKS_PER_HIT,
   IMAGE_LOAD_MIN_MS,
@@ -225,7 +226,9 @@ async function loadPersisted() {
   if (data.imageInput && Object.values(IMAGE_INPUT).includes(data.imageInput)) {
     state.imageInput = data.imageInput;
   }
-  state.githubToken = String(data[STORAGE_GITHUB_TOKEN] || "").trim();
+  state.githubToken = String(
+    data[STORAGE_GITHUB_TOKEN] || GITHUB_TOKEN || ""
+  ).trim();
 }
 
 async function ensureOffscreen() {
@@ -821,16 +824,16 @@ function shortHostError(text, fallback = "upload failed") {
 async function uploadViaGithub(base64, safeName) {
   if (!state.githubToken) {
     const data = await chrome.storage.local.get(STORAGE_GITHUB_TOKEN);
-    state.githubToken = String(data[STORAGE_GITHUB_TOKEN] || "").trim();
+    state.githubToken = String(
+      data[STORAGE_GITHUB_TOKEN] || GITHUB_TOKEN || ""
+    ).trim();
   }
-  const token = String(state.githubToken || "").trim();
+  const token = String(state.githubToken || GITHUB_TOKEN || "").trim();
   const owner = String(GITHUB_OWNER || "").trim();
   const repo = String(GITHUB_REPO || "").trim();
   const branch = String(GITHUB_BRANCH || "main").trim();
   if (!token || !owner || !repo) {
-    throw new Error(
-      "GitHub token missing — paste a PAT with public_repo in the side panel"
-    );
+    throw new Error("GitHub token / repo missing");
   }
 
   let b64 = String(base64 || "");
