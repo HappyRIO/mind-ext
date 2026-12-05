@@ -14,6 +14,7 @@ import {
   GITHUB_RAW_BASE,
   GITHUB_TOKEN,
   STORAGE_GITHUB_TOKEN,
+  ZIP_TASK_FILENAME,
   MAX_TASKS_PER_HIT,
   IMAGE_LOAD_MIN_MS,
   IMAGE_LOAD_MAX_MS,
@@ -30,6 +31,7 @@ import {
   MSG,
 } from "../shared/constants.js";
 import { parseEvaluationReply, isExtraLow, isTie } from "../shared/parse.js";
+import { base64ToBytes, bytesToBase64, buildZipStore } from "../shared/zip.js";
 
 const state = {
   mode: DEFAULT_MODE,
@@ -1039,6 +1041,137 @@ async function prepareImagesForPaste(images) {
 }
 
 /**
+ * Pack captured images into task.zip with stable names:
+ * reference-1.png … reference-N.png, image-A.png, image-B.png
+ */
+async function buildTaskZipFromImages(images) {
+  const entries = [];
+  for (const img of images || []) {
+    const name = String(img.filename || "image.png").replace(/[^\w.-]+/g, "_");
+    entries.push({ name, data: base64ToBytes(img.base64) });
+  }
+  if (!entries.length) {
+    throw new Error("no images to pack into task.zip");
+  }
+  const zipBytes = buildZipStore(entries);
+  const zipBase64 = bytesToBase64(zipBytes);
+  log(
+    `Built ${ZIP_TASK_FILENAME}: ${entries.length} files, ~${Math.round(zipBytes.length / 1024)}KB (${entries
+      .map((e) => e.name)
+      .join(", ")})`
+  );
+  return {
+    base64: zipBase64,
+    mime: "application/zip",
+    filename: ZIP_TASK_FILENAME,
+    members: entries.map((e) => e.name),
+  };
+}
+
+function formatZipPrompt(members, prompt) {
+  const list = (members || []).map((name) => `- ${name}`).join("\n");
+  return (
+    `The attached ${ZIP_TASK_FILENAME} contains these images (use by filename):\n` +
+    `${list}\n\n` +
+    `${prompt || ""}`.trim()
+  );
+}
+
+async function pastePromptAndZip(gptId, prompt, zipFile) {
+  const clear = await sendToTab(
+    gptId,
+    "CHATGPT_CLEAR_COMPOSER",
+    undefined,
+    { retries: 2, timeoutMs: 30000, injectTimeoutMs: 15000 }
+  );
+  if (!clear?.ok) {
+    return { ok: false, reason: clear?.reason || "failed to clear ChatGPT composer" };
+  }
+  if ((clear.attachmentCount || 0) > 0) {
+    return {
+      ok: false,
+      reason: `ChatGPT composer still has ${clear.attachmentCount} leftover attachment(s) after clear`,
+      attachmentCount: clear.attachmentCount,
+    };
+  }
+
+  setPhase("paste", `Attaching ${ZIP_TASK_FILENAME} to ChatGPT…`);
+  const beforeSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
+    retries: 1,
+    timeoutMs: 10000,
+    injectTimeoutMs: 8000,
+  }).catch(() => null);
+  const beforeCount = beforeSnap?.attachmentCount ?? 0;
+
+  let result = await sendToTab(
+    gptId,
+    "CHATGPT_ATTACH_IMAGE",
+    {
+      base64: zipFile.base64,
+      mime: zipFile.mime || "application/zip",
+      filename: zipFile.filename || ZIP_TASK_FILENAME,
+    },
+    { retries: 1, retryDelayMs: 1000, timeoutMs: 90000, injectTimeoutMs: 15000 }
+  );
+
+  if (!result?.ok) {
+    log(`Content-script zip attach failed — MAIN-world inject…`, "warn");
+    try {
+      result = await attachImageViaMainWorld(gptId, zipFile, beforeCount);
+    } catch (err) {
+      result = {
+        ok: false,
+        reason: `MAIN-world zip attach error: ${err?.message || err}`,
+      };
+    }
+  }
+
+  const afterSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
+    retries: 1,
+    timeoutMs: 10000,
+    injectTimeoutMs: 8000,
+  }).catch(() => null);
+  const attachmentCount = afterSnap?.attachmentCount ?? result?.attachmentCount ?? 0;
+  if (!result?.ok || attachmentCount < 1) {
+    return {
+      ok: false,
+      reason: result?.reason || "failed to attach task.zip",
+      attachmentCount,
+      expected: 1,
+      method: "zip",
+    };
+  }
+
+  const body = formatZipPrompt(zipFile.members, prompt);
+  setPhase("paste", "Pasting prompt into ChatGPT…");
+  const textResult = await sendToTab(
+    gptId,
+    "CHATGPT_INSERT_TEXT",
+    { prompt: body },
+    { retries: 2, timeoutMs: 60000, injectTimeoutMs: 15000 }
+  );
+  if (!textResult?.ok) {
+    return {
+      ok: false,
+      reason: textResult?.reason || "failed to insert zip prompt text",
+      attachmentCount,
+      expected: 1,
+      method: "zip",
+    };
+  }
+
+  return {
+    ok: true,
+    method: "zip",
+    attachmentCount,
+    expected: 1,
+    textLength: textResult.textLength,
+    members: zipFile.members,
+    attached: [{ index: 0, filename: zipFile.filename, ...result }],
+  };
+}
+
+/**
  * Assign a file onto ChatGPT's hidden input from the page MAIN world so React
  * sees the same handlers as a real picker. Used when the isolated content
  * script attach path fails.
@@ -1060,6 +1193,8 @@ async function attachImageViaMainWorld(tabId, img, beforeCount) {
           lastModified: Date.now(),
         });
 
+        const preferGeneral =
+          /\.zip$/i.test(fileName || "") || /zip|octet-stream/i.test(mimeType || "");
         const score = (el) => {
           if (!(el instanceof HTMLInputElement) || el.type !== "file") return -1;
           const id = (el.id || "").toLowerCase();
@@ -1067,10 +1202,19 @@ async function attachImageViaMainWorld(tabId, img, beforeCount) {
           const aria = (el.getAttribute("aria-label") || "").toLowerCase();
           const accept = (el.getAttribute("accept") || "").toLowerCase();
           let s = 1;
-          if (/upload-files|upload-photos/.test(id)) s += 40;
+          if (/upload-files|upload_files/.test(id)) s += 45;
+          else if (/upload-photos|upload_photos/.test(id)) s += preferGeneral ? 5 : 40;
           if (/upload|file|photo|attach/.test(testid)) s += 30;
-          if (/attach (photos|files)|add photos|upload/.test(aria)) s += 25;
-          if (accept.includes("image")) s += 20;
+          if (/attach (photos|files)|add photos|upload|add files/.test(aria)) s += 25;
+          if (preferGeneral) {
+            if (!accept || accept.includes("*") || /zip|octet-stream|application/.test(accept)) {
+              s += 30;
+            }
+            if (accept.includes("image") && !/zip|\*/.test(accept)) s -= 35;
+            if (/photo|camera/.test(`${id} ${testid} ${aria}`)) s -= 20;
+          } else if (accept.includes("image")) {
+            s += 20;
+          }
           if (el.multiple) s += 10;
           if (!accept) s += 8;
           if (/^_r_|^r:|^:r/.test(id)) s -= 25;
@@ -1907,13 +2051,19 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
   );
 
   const useLinks = state.imageInput === IMAGE_INPUT.LINKS;
+  const useZip = state.imageInput === IMAGE_INPUT.ZIP;
   let images = [];
   let linkItems = [];
+  let zipFile = null;
 
   assertRunning();
   if (useLinks) {
     setPhase("fetch_images", "Capturing + rehosting images…");
     linkItems = await buildRehostedLinkPayload(extract, annId);
+  } else if (useZip) {
+    setPhase("fetch_images", "Downloading images for task.zip…");
+    images = await buildImagePayload(extract, annId);
+    zipFile = await buildTaskZipFromImages(images);
   } else {
     setPhase("fetch_images", "Downloading images for ChatGPT paste…");
     images = await buildImagePayload(extract, annId);
@@ -1957,7 +2107,9 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
     "paste",
     useLinks
       ? "Pasting image links + prompt into ChatGPT…"
-      : "Pasting prompt + images into ChatGPT…"
+      : useZip
+        ? `Attaching ${ZIP_TASK_FILENAME} + prompt into ChatGPT…`
+        : "Pasting prompt + images into ChatGPT…"
   );
   await showTabForPhase("paste");
 
@@ -1967,18 +2119,26 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
         withEvalSuffix(extract.prompt),
         linkItems
       )
-    : await pastePromptAndImages(
-        gptId,
-        withEvalSuffix(extract.prompt),
-        images
-      );
+    : useZip
+      ? await pastePromptAndZip(
+          gptId,
+          withEvalSuffix(extract.prompt),
+          zipFile
+        )
+      : await pastePromptAndImages(
+          gptId,
+          withEvalSuffix(extract.prompt),
+          images
+        );
   if (!paste?.ok) {
     throw new Error(
       paste?.detail ||
         paste?.reason ||
         (useLinks
           ? `paste failed (links=${paste?.linkCount ?? "?"}/${linkItems.length})`
-          : `paste failed (attachments=${paste?.attachmentCount ?? "?"}/${images.length})`)
+          : useZip
+            ? `paste failed (zip attachments=${paste?.attachmentCount ?? "?"}/1)`
+            : `paste failed (attachments=${paste?.attachmentCount ?? "?"}/${images.length})`)
     );
   }
   if (useLinks) {
@@ -1986,6 +2146,10 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
       throw new Error(
         `paste incomplete: composer has ${paste.linkCount}/${linkItems.length} links — not sending`
       );
+    }
+  } else if (useZip) {
+    if ((paste.attachmentCount ?? 0) < 1) {
+      throw new Error("paste incomplete: task.zip not attached — not sending");
     }
   } else if ((paste.attachmentCount ?? 0) !== images.length) {
     throw new Error(
@@ -1998,6 +2162,10 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
   if (useLinks) {
     log(
       `Pasted into ChatGPT composer (links=${paste.linkCount}/${linkItems.length}, text=${paste.textLength} chars, no file uploads)`
+    );
+  } else if (useZip) {
+    log(
+      `Pasted into ChatGPT composer (zip=${ZIP_TASK_FILENAME}, members=${(paste.members || []).join(", ")}, text=${paste.textLength} chars)`
     );
   } else {
     log(
@@ -2013,8 +2181,13 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
     setPhase("confirm_paste", "Confirm paste looks correct, then Continue (or Retry).");
     const action = await waitForConfirm("paste", {
       promptPreview: extract.prompt.slice(0, 240),
-      imageCount: useLinks ? linkItems.length : images.length,
+      imageCount: useLinks
+        ? linkItems.length
+        : useZip
+          ? 1
+          : images.length,
       imageInput: state.imageInput,
+      zipMembers: useZip ? zipFile?.members : undefined,
     });
     if (action === "retry") {
       log("Retry paste requested");

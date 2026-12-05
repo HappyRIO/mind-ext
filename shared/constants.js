@@ -23,20 +23,26 @@ export const TASK_TYPE_LABELS = {
 
 /**
  * How images are given to ChatGPT.
- * - files: attach captured image bytes (original quality; hits upload limits)
+ * - zip: one task.zip (reference-N.png + image-A/B.png) + prompt text
+ * - files: attach each captured image (original quality; hits upload limits)
  * - links: capture → rehost via GitHub Raw → paste public https URLs
  */
 export const IMAGE_INPUT = {
+  ZIP: "zip",
   FILES: "files",
   LINKS: "links",
 };
 
-export const DEFAULT_IMAGE_INPUT = IMAGE_INPUT.FILES;
+export const DEFAULT_IMAGE_INPUT = IMAGE_INPUT.ZIP;
 
 export const IMAGE_INPUT_LABELS = {
+  [IMAGE_INPUT.ZIP]: "ZIP",
   [IMAGE_INPUT.FILES]: "Files",
   [IMAGE_INPUT.LINKS]: "Links",
 };
+
+/** Single archive attached in ZIP image-input mode. */
+export const ZIP_TASK_FILENAME = "task.zip";
 
 /**
  * GitHub Raw (Links rehost).

@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.47";
+  const BUILD = "0.2.49";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -78,17 +78,27 @@
     );
   }
 
-  function scoreFileInput(el) {
+  function scoreFileInput(el, { preferGeneral = false } = {}) {
     if (!(el instanceof HTMLInputElement) || el.type !== "file") return -1;
     const id = (el.id || "").toLowerCase();
     const testid = (el.getAttribute("data-testid") || "").toLowerCase();
     const aria = (el.getAttribute("aria-label") || "").toLowerCase();
     const accept = (el.getAttribute("accept") || "").toLowerCase();
     let score = 1;
-    if (/upload-files|upload-photos|upload_files|upload_photos/.test(id)) score += 40;
+    if (/upload-files|upload_files/.test(id)) score += 45;
+    else if (/upload-photos|upload_photos/.test(id)) score += preferGeneral ? 5 : 40;
     if (/upload|file|photo|attach/.test(testid)) score += 30;
-    if (/attach (photos|files)|add photos|upload/.test(aria)) score += 25;
-    if (accept.includes("image")) score += 20;
+    if (/attach (photos|files)|add photos|upload|add files/.test(aria)) score += 25;
+    if (preferGeneral) {
+      // ZIP / docs need #upload-files (or open accept), not photos-only.
+      if (!accept || accept.includes("*") || /zip|octet-stream|application/.test(accept)) {
+        score += 30;
+      }
+      if (accept.includes("image") && !/zip|\*/.test(accept)) score -= 35;
+      if (/photo|camera/.test(`${id} ${testid} ${aria}`)) score -= 20;
+    } else if (accept.includes("image")) {
+      score += 20;
+    }
     if (el.multiple) score += 10;
     // Prefer open-ended file inputs (current ChatGPT #upload-files) over camera-only.
     if (!accept) score += 8;
@@ -98,14 +108,14 @@
     return score;
   }
 
-  function listFileInputCandidates() {
+  function listFileInputCandidates({ preferGeneral = false } = {}) {
     const form = findComposerForm();
     const seen = new Set();
     const ranked = [];
 
     const push = (el, inForm) => {
       if (!el || seen.has(el)) return;
-      const score = scoreFileInput(el);
+      const score = scoreFileInput(el, { preferGeneral });
       if (score <= 0) return;
       seen.add(el);
       ranked.push({ el, score, inForm: Boolean(inForm) });
@@ -156,8 +166,8 @@
     // Attachment previews are usually blob:/data: or named files, not UI icons.
     return (
       /blob:|data:image/i.test(src) ||
-      /\.(png|jpe?g|gif|webp|bmp)(\?|$)/i.test(src) ||
-      /\.(png|jpe?g|gif|webp)/i.test(alt)
+      /\.(png|jpe?g|gif|webp|bmp|zip)(\?|$)/i.test(src) ||
+      /\.(png|jpe?g|gif|webp|zip)/i.test(alt)
     );
   }
 
@@ -506,7 +516,10 @@
   }
 
   async function attachImageViaFileInput(file) {
-    let candidates = listFileInputCandidates();
+    const preferGeneral =
+      /\.zip$/i.test(file?.name || "") ||
+      /zip|octet-stream/i.test(file?.type || "");
+    let candidates = listFileInputCandidates({ preferGeneral });
     if (!candidates.length) {
       // Last resort: open attach menu only when NO file input exists yet.
       const form = findComposerForm() || document;
@@ -522,7 +535,7 @@
         } catch {
           // ignore
         }
-        candidates = listFileInputCandidates();
+        candidates = listFileInputCandidates({ preferGeneral });
       }
     }
     if (!candidates.length) {

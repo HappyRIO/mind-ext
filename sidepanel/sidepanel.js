@@ -248,7 +248,9 @@ function render(state) {
       paste:
         state.imageInput === "links"
           ? "Image links + prompt ready in ChatGPT. Confirm to send (or Retry)."
-          : "Paste ready in ChatGPT. Confirm to send (or Retry).",
+          : state.imageInput === "zip"
+            ? "task.zip + prompt ready in ChatGPT. Confirm to send (or Retry)."
+            : "Paste ready in ChatGPT. Confirm to send (or Retry).",
       answer: detail.tie
         ? `Tie / ${conf}. Confirm skip & wait expire?`
         : `Answer: ${choiceText} / ${conf}. Confirm?`,
