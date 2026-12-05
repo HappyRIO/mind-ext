@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.33";
+  const BUILD = "0.2.59";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -381,6 +381,35 @@
     return `${p}||${a.slice(-80)}||${b.slice(-80)}`;
   }
 
+  /**
+   * Ensure the page still shows the same task we evaluated (prompt + images).
+   * Used before select/submit so a ChatGPT answer cannot land on a newer pair.
+   */
+  function matchExpectedTask(expectedFingerprint) {
+    const expected = String(expectedFingerprint || "").trim();
+    if (!expected) return { ok: true, skipped: true, fingerprint: taskFingerprint() };
+    const timer = getTimerInfo();
+    if (timer.expired || isExpirationModalVisible()) {
+      return {
+        ok: false,
+        reason: "task expired — answer no longer matches a live pair",
+        fingerprint: taskFingerprint(),
+        expired: true,
+      };
+    }
+    const current = taskFingerprint();
+    if (current !== expected) {
+      return {
+        ok: false,
+        reason: "page task changed — answer belongs to a previous pair",
+        fingerprint: current,
+        expectedFingerprint: expected,
+        changed: true,
+      };
+    }
+    return { ok: true, fingerprint: current };
+  }
+
   function imgReady(img) {
     if (!img) return false;
     if (!img.complete) return false;
@@ -465,6 +494,7 @@
     if (!imageA || !imageB) return { ok: false, reason: "missing generated images" };
 
     const references = collectReferenceImageUrls();
+    const progress = detectTaskProgress();
     return {
       ok: true,
       taskKind: kind,
@@ -473,6 +503,9 @@
       imageA,
       imageB,
       fingerprint: taskFingerprint(),
+      progress,
+      progressCompleted: progress?.completed ?? null,
+      progressCurrent: progress?.current ?? null,
       timerText: textOf(document.querySelector(SELECTORS.timer)),
       url: location.href,
     };
@@ -695,11 +728,22 @@
     };
   }
 
-  async function clickPanel(which) {
+  async function clickPanel(which, expectedFingerprint) {
+    const match = matchExpectedTask(expectedFingerprint);
+    if (!match.ok) {
+      return {
+        ok: false,
+        selected: false,
+        reason: match.reason,
+        fingerprint: match.fingerprint,
+        changed: Boolean(match.changed),
+        expired: Boolean(match.expired),
+      };
+    }
     const choice = which === "B" ? "B" : "A";
     const kind = detectTaskKind();
-    if (kind === TASK_KINDS.SBS) return clickSbsPick(choice);
-    return clickMetaPanel(choice);
+    if (kind === TASK_KINDS.SBS) return { ...clickSbsPick(choice), fingerprint: match.fingerprint };
+    return { ...clickMetaPanel(choice), fingerprint: match.fingerprint };
   }
 
   function isSubmitBlocked() {
@@ -709,7 +753,18 @@
     return style.display !== "none" && style.visibility !== "hidden";
   }
 
-  async function submitSelection() {
+  async function submitSelection(expectedFingerprint) {
+    const match = matchExpectedTask(expectedFingerprint);
+    if (!match.ok) {
+      return {
+        ok: false,
+        reason: match.reason,
+        fingerprint: match.fingerprint,
+        changed: Boolean(match.changed),
+        expired: Boolean(match.expired),
+      };
+    }
+
     const btn = document.querySelector(SELECTORS.submit);
     if (!btn) return { ok: false, reason: "submit button missing" };
 
@@ -718,8 +773,20 @@
       await sleep(400);
     }
 
+    // Re-check after cooldown — task can flip while the shield is up.
+    const again = matchExpectedTask(expectedFingerprint);
+    if (!again.ok) {
+      return {
+        ok: false,
+        reason: again.reason,
+        fingerprint: again.fingerprint,
+        changed: Boolean(again.changed),
+        expired: Boolean(again.expired),
+      };
+    }
+
     btn.click();
-    return { ok: true };
+    return { ok: true, fingerprint: again.fingerprint };
   }
 
   function isExpirationModalVisible() {
@@ -759,6 +826,124 @@
     return primary;
   }
 
+  function isModalVisiblyOpen(modal) {
+    if (!(modal instanceof HTMLElement)) return false;
+    if (!modal.classList.contains("show") && modal.getAttribute("aria-hidden") === "true") {
+      return false;
+    }
+    if (modal.getAttribute("aria-hidden") === "true" && !modal.classList.contains("show")) {
+      return false;
+    }
+    const style = getComputedStyle(modal);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    if (Number(style.opacity || "1") < 0.5) return false;
+    const dialog = modal.querySelector(".modal-dialog") || modal;
+    const rect = dialog.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 40) return false;
+    if (rect.bottom < 0 || rect.top > window.innerHeight) return false;
+    return modal.classList.contains("show") || style.display === "block";
+  }
+
+  function modalText(modal) {
+    if (!modal) return "";
+    const clone = modal.cloneNode(true);
+    clone.querySelectorAll("script, style").forEach((n) => n.remove());
+    return textOf(clone).replace(/\s+/g, " ").trim();
+  }
+
+  /**
+   * Training/exam often shows a "stage update" Bootstrap modal between stages.
+   * It blocks the form until dismissed (OK / Continue / Next).
+   */
+  function findStageUpdateModal() {
+    const modals = [...document.querySelectorAll(".modal")].filter((m) => {
+      if (m.id === "expirationModal" || m.matches?.(SELECTORS.expirationModal)) return false;
+      return isModalVisiblyOpen(m);
+    });
+    for (const modal of modals) {
+      const t = modalText(modal);
+      if (!t) continue;
+      const looksStage =
+        /stage\s+\d+/i.test(t) ||
+        /training\s+stage/i.test(t) ||
+        /exam\s+stage/i.test(t) ||
+        /next\s+stage/i.test(t) ||
+        /stage\s+(update|complete|completed|finished|cleared)/i.test(t) ||
+        /completed\s+stage/i.test(t) ||
+        /moving\s+on/i.test(t) ||
+        /new\s+stage/i.test(t) ||
+        /you\s+have\s+completed\s+this\s+stage/i.test(t);
+      if (looksStage) return { modal, text: t.slice(0, 240), kind: "stage" };
+    }
+    // Any other blocking non-expire modal with a primary action (info/update).
+    for (const modal of modals) {
+      const t = modalText(modal);
+      const hasAction = [...modal.querySelectorAll("button, a.btn")].some((b) =>
+        /^(ok|okay|continue|next|got it|close|dismiss|proceed)$/i.test(
+          textOf(b).replace(/[!.]+$/g, "").trim()
+        ) ||
+        /ok|continue|next|got it|proceed/i.test(textOf(b))
+      );
+      if (hasAction && t.length > 8 && t.length < 1200) {
+        return { modal, text: t.slice(0, 240), kind: "info" };
+      }
+    }
+    return null;
+  }
+
+  function dismissStageUpdateModal() {
+    const found = findStageUpdateModal();
+    if (!found?.modal) {
+      return { ok: false, dismissed: false, reason: "no stage/info modal" };
+    }
+    const { modal, text, kind } = found;
+    const buttons = [...modal.querySelectorAll("button, a.btn")];
+    const rank = (el) => {
+      const label = textOf(el).replace(/\s+/g, " ").trim();
+      const id = (el.id || "").toLowerCase();
+      const cls = String(el.className || "").toLowerCase();
+      let score = 0;
+      if (/^(ok|okay)$/i.test(label)) score += 100;
+      if (/continue|proceed|got it|next stage|next/i.test(label)) score += 90;
+      if (/primary|success/i.test(cls)) score += 40;
+      if (/ok|continue|next/i.test(id)) score += 30;
+      if (/close|dismiss|cancel|btn-close/i.test(`${label} ${cls} ${id}`)) score += 10;
+      if (el.disabled) score -= 100;
+      return score;
+    };
+    buttons.sort((a, b) => rank(b) - rank(a));
+    const btn = buttons.find((b) => rank(b) > 0);
+    if (!btn) {
+      return {
+        ok: false,
+        dismissed: false,
+        reason: "stage modal has no dismiss button",
+        text,
+        kind,
+      };
+    }
+    try {
+      btn.focus?.();
+      btn.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, view: window })
+      );
+      btn.click();
+    } catch {
+      try {
+        btn.click();
+      } catch (err) {
+        return { ok: false, dismissed: false, reason: String(err?.message || err), text, kind };
+      }
+    }
+    return {
+      ok: true,
+      dismissed: true,
+      kind,
+      text,
+      button: textOf(btn).slice(0, 40),
+    };
+  }
+
   function dismissExpirationModal() {
     const okBtn =
       document.querySelector(SELECTORS.expirationOk) ||
@@ -783,6 +968,7 @@
     // "The task expires in 6 minutes and 43 seconds." OR "Time is up!"
     const min = text.match(/(\d+)\s*minute/i);
     const sec = text.match(/(\d+)\s*second/i);
+    const parsedCountdown = Boolean(min || sec) && /expires in/i.test(text || "");
     const minutes = min ? Number(min[1]) : 0;
     const seconds = sec ? Number(sec[1]) : 0;
     const modalVisible = isExpirationModalVisible();
@@ -795,9 +981,14 @@
         (timeIsUp && modalVisible) ||
         (/task expired/i.test(text) && modalVisible) ||
         (remainingIsZero(minutes, seconds, text) && modalVisible);
+    // null = timer text not parseable (do NOT treat as 0 / short-skip forever).
+    let remainingMs = null;
+    if (timeIsUp || expired) remainingMs = 0;
+    else if (parsedCountdown) remainingMs = (minutes * 60 + seconds) * 1000;
     return {
       text,
-      remainingMs: timeIsUp ? 0 : (minutes * 60 + seconds) * 1000,
+      remainingMs,
+      remainingKnown: remainingMs != null,
       expired,
       modalVisible: liveCountdown ? false : modalVisible,
       timeIsUp: liveCountdown ? false : timeIsUp && modalVisible,
@@ -1184,6 +1375,9 @@
           waitedMs: Date.now() - start,
         };
       }
+      // Stage-update modal: content script cannot paste to ChatGPT; report via
+      // PAGE_STATUS and let the service worker paste + dismiss.
+      // Keep waiting so the SW poll can handle it.
       // Still on training UI with no alert yet — keep waiting (do not advance).
       // Fingerprint may already show the next sample under the banner; ignore that.
       await sleep(pollMs);
@@ -1237,6 +1431,7 @@
     const feedback = readTrainingFeedback();
     const training = isTrainingPage();
     const exam = isExamPage();
+    const stageModal = findStageUpdateModal();
     return {
       ok: true,
       isAnnotationPage: annotation,
@@ -1247,6 +1442,7 @@
       modalVisible: Boolean(timer.modalVisible),
       timerText: timer.text || "",
       remainingMs: timer.remainingMs || 0,
+      remainingKnown: timer.remainingKnown !== false,
       progress,
       training,
       exam,
@@ -1257,6 +1453,9 @@
       imagesLoaded: Boolean(imgReady(imgA) && imgReady(imgB)),
       referenceCount: collectReferenceImageUrls().length,
       promptPreview: annotation ? textOf(getPromptElement()).slice(0, 160) : "",
+      stageModal: Boolean(stageModal),
+      stageModalKind: stageModal?.kind || null,
+      stageModalText: stageModal?.text || null,
     };
   }
 
@@ -1292,9 +1491,12 @@
         case "ANNOTATION_WAIT_IMAGES":
           return waitForImagesLoaded(payload || {});
         case "ANNOTATION_SELECT":
-          return clickPanel(payload?.choice === "B" ? "B" : "A");
+          return clickPanel(
+            payload?.choice === "B" ? "B" : "A",
+            payload?.expectedFingerprint
+          );
         case "ANNOTATION_SUBMIT":
-          return submitSelection();
+          return submitSelection(payload?.expectedFingerprint);
         case "ANNOTATION_FEEDBACK":
           return readTrainingFeedback();
         case "ANNOTATION_WAIT_FEEDBACK":
@@ -1326,6 +1528,8 @@
             timerText: timer.text,
           };
         }
+        case "ANNOTATION_DISMISS_STAGE_MODAL":
+          return dismissStageUpdateModal();
         case "ANNOTATION_WAIT_NEXT":
           return waitUntilTaskChanges(payload?.fingerprint, payload?.timeoutMs);
         case "ANNOTATION_HIT_STATUS":

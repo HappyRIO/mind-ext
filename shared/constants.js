@@ -98,6 +98,11 @@ export const CHAT_REPLY_TIMEOUT_MS = 10 * 60 * 1000;
 export const CHAT_REPLY_HARD_TIMEOUT_MS = 15 * 60 * 1000;
 /** How often to refresh expire timer from the annotation site. */
 export const EXPIRE_POLL_MS = 5000;
+/**
+ * ChatGPT eval usually needs ~2 minutes. If the site timer has less than this
+ * left when a task starts, skip it: wait for expire → click OK → next task.
+ */
+export const TASK_MIN_REMAINING_MS = 2 * 60 * 1000;
 
 export const MSG = {
   GET_STATE: "GET_STATE",

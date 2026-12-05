@@ -28,6 +28,7 @@ import {
   CHAT_REPLY_TIMEOUT_MS,
   CHAT_REPLY_HARD_TIMEOUT_MS,
   EXPIRE_POLL_MS,
+  TASK_MIN_REMAINING_MS,
   MSG,
 } from "../shared/constants.js";
 import { parseEvaluationReply, isExtraLow, isTie } from "../shared/parse.js";
@@ -149,6 +150,8 @@ const ANNOTATION_PHASES = new Set([
   "extract",
   "fetch_images",
   "skip_expire",
+  "skip_short_timer",
+  "stale_recover",
   "select",
   "confirm_select",
   "confirm_submit",
@@ -208,7 +211,51 @@ function setPhase(phase, status) {
 }
 
 function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
+  // Abortable: Stop must interrupt long waits (paste gaps, expire polls, etc.).
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const tick = () => {
+      if (state.stopRequested) {
+        reject(new Error("Stopped by user"));
+        return;
+      }
+      const left = ms - (Date.now() - start);
+      if (left <= 0) {
+        resolve();
+        return;
+      }
+      setTimeout(tick, Math.min(250, left));
+    };
+    tick();
+  });
+}
+
+/** Race a promise against Stop so we don't sit on a 90s tab message after Stop. */
+function withStop(promise, label = "Stopped by user") {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const iv = setInterval(() => {
+      if (!state.stopRequested || settled) return;
+      settled = true;
+      clearInterval(iv);
+      reject(new Error(label));
+    }, 200);
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(iv);
+        if (state.stopRequested) reject(new Error(label));
+        else resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(iv);
+        reject(err);
+      }
+    );
+  });
 }
 
 async function loadPersisted() {
@@ -256,11 +303,48 @@ async function ensureOffscreen() {
   }
 }
 
-function waitForConfirm(kind, detail) {
+/**
+ * Half/Step confirm with expire awareness: if the site task dies while the
+ * user is confirming, resolve as "stale" so we never submit a discarded answer.
+ */
+function waitForConfirm(kind, detail, { annId = null, expectedFingerprint = null } = {}) {
   state.pendingConfirm = { kind, detail, at: Date.now() };
   emit();
   return new Promise((resolve) => {
-    confirmWaiters.push({ kind, resolve });
+    const waiter = { kind, resolve, done: false };
+    confirmWaiters.push(waiter);
+
+    if (!annId) return;
+
+    const poll = async () => {
+      while (!waiter.done && state.pendingConfirm) {
+        try {
+          const page = await sendToTab(annId, "ANNOTATION_PAGE_STATUS", undefined, {
+            retries: 1,
+            timeoutMs: 4000,
+            injectTimeoutMs: 4000,
+          });
+          if (page?.expired || page?.modalVisible) {
+            log(`Task expired during ${kind} confirm — cancelling confirm`, "warn");
+            resolveConfirm("stale");
+            return;
+          }
+          if (
+            expectedFingerprint &&
+            page?.fingerprint &&
+            page.fingerprint !== expectedFingerprint
+          ) {
+            log(`Task changed during ${kind} confirm — cancelling confirm`, "warn");
+            resolveConfirm("stale");
+            return;
+          }
+        } catch {
+          // ignore probe errors while confirming
+        }
+        await sleep(2000);
+      }
+    };
+    poll().catch(() => {});
   });
 }
 
@@ -269,7 +353,10 @@ function resolveConfirm(action) {
   confirmWaiters = [];
   state.pendingConfirm = null;
   emit();
-  for (const w of waiters) w.resolve(action);
+  for (const w of waiters) {
+    w.done = true;
+    w.resolve(action);
+  }
 }
 
 function withTimeout(promise, ms, label = "timeout") {
@@ -411,42 +498,52 @@ async function sendToTab(tabId, type, payload, options = {}) {
     timeoutMs = isChatgpt ? 20000 : 8000,
     injectTimeoutMs = isChatgpt ? 20000 : 4000,
     inject = true,
+    ignoreStop = false,
   } = options;
+
+  if (!ignoreStop) assertRunning();
 
   const files = isChatgpt ? ["content/chatgpt.js"] : ["content/annotation.js"];
 
   const attemptOnce = async (doInject) => {
+    if (!ignoreStop) assertRunning();
     if (doInject) {
       if (isChatgpt) await wakeTab(tabId);
       // executeScript can hang forever on some ChatGPT tabs — always bound it
       await injectContentScript(tabId, files, injectTimeoutMs);
     }
-    return await withTimeout(
+    const msg = withTimeout(
       chrome.tabs.sendMessage(tabId, { type, payload }),
       timeoutMs,
       `tab message timeout (${type})`
     );
+    return ignoreStop ? msg : withStop(msg);
   };
 
   try {
     return await attemptOnce(false);
   } catch (err) {
+    if (state.stopRequested && !ignoreStop) throw new Error("Stopped by user");
     if (!inject) throw err;
     if (isChatgpt) {
       // One structured recovery instead of 8×4s inject storms
       try {
+        if (!ignoreStop) assertRunning();
         await ensureChatgptReady(tabId);
         return await attemptOnce(false);
       } catch (readyErr) {
+        if (state.stopRequested && !ignoreStop) throw new Error("Stopped by user");
         log(`ChatGPT ready failed: ${readyErr?.message || readyErr}`, "warn");
       }
     }
     let lastErr = err;
     for (let attempt = 0; attempt < retries; attempt++) {
       try {
+        if (!ignoreStop) assertRunning();
         return await attemptOnce(true);
       } catch (e) {
         lastErr = e;
+        if (state.stopRequested && !ignoreStop) throw new Error("Stopped by user");
         await sleep(retryDelayMs);
       }
     }
@@ -474,6 +571,97 @@ function isLiveTaskTimer(timer = {}) {
   if (timer.modalVisible || timer.timeIsUp || timer.expired) return false;
   if (/time is up/i.test(text)) return false;
   return Boolean(text) && !/expired|time is up/i.test(text);
+}
+
+/**
+ * Training/exam "stage update" modal:
+ * 1) paste modal text into ChatGPT (so the model learns the stage change)
+ * 2) click OK/Continue to clear the blocker
+ */
+async function handleStageModalIfPresent(annId, gptId = state.chatgptTabId) {
+  try {
+    const page = await sendToTab(annId, "ANNOTATION_PAGE_STATUS", undefined, {
+      retries: 1,
+      timeoutMs: 4000,
+      injectTimeoutMs: 4000,
+    });
+    if (!page?.stageModal) return { dismissed: false, pasted: false };
+
+    const modalText = String(page.stageModalText || "").trim();
+    let pasted = false;
+    if (modalText && gptId) {
+      assertRunning();
+      setPhase("paste", "Pasting stage-update modal into ChatGPT…");
+      await showTabForPhase("paste");
+      const body = withEvalSuffix(
+        `[Training stage update from annotation site]\n\n${modalText}\n\n` +
+          `(Acknowledge this stage change. Use it as context for the next tasks; ` +
+          `do not invent Winner/Confidence until the next image pair is provided.)`
+      );
+      try {
+        await ensureChatgptReady(gptId);
+        await ensureChatgptIdleForPaste(gptId, {
+          timeoutMs: 180000,
+          label: "stage-modal paste",
+          hardFail: true,
+        });
+
+        const paste = await sendToTab(
+          gptId,
+          "CHATGPT_PASTE_ONLY",
+          { prompt: body, images: [], pasteGapMs: 400 },
+          { retries: 2, timeoutMs: 60000, injectTimeoutMs: 15000 }
+        );
+        if (paste?.ok) {
+          const sent = await sendToTab(gptId, "CHATGPT_SEND", undefined, {
+            timeoutMs: 30000,
+            injectTimeoutMs: 15000,
+          });
+          if (sent?.ok) {
+            pasted = true;
+            log(`Stage modal pasted to ChatGPT (${modalText.length} chars)`);
+            await ensureChatgptIdleForPaste(gptId, {
+              timeoutMs: 180000,
+              label: "after stage-modal send",
+              hardFail: false,
+            });
+          } else {
+            log(`Stage modal send failed: ${sent?.reason || "send failed"}`, "warn");
+          }
+        } else {
+          log(`Stage modal paste failed: ${paste?.reason || "paste failed"}`, "warn");
+        }
+      } catch (err) {
+        log(`Stage modal ChatGPT paste error: ${err?.message || err}`, "warn");
+      }
+    } else if (modalText && !gptId) {
+      log("Stage modal present but no ChatGPT tab — dismiss only", "warn");
+    }
+
+    await showTabForPhase("next");
+    const res = await sendToTab(annId, "ANNOTATION_DISMISS_STAGE_MODAL", undefined, {
+      retries: 1,
+      timeoutMs: 5000,
+      injectTimeoutMs: 5000,
+    });
+    if (res?.dismissed) {
+      log(
+        `Dismissed ${res.kind || "stage"} modal` +
+          (res.button ? ` via "${res.button}"` : "") +
+          (pasted ? " (after ChatGPT paste)" : "")
+      );
+      await sleep(800);
+    }
+    return { ...(res || { dismissed: false }), pasted, text: modalText };
+  } catch (err) {
+    log(`Stage modal handle: ${err?.message || err}`, "warn");
+    return { dismissed: false, pasted: false, reason: String(err?.message || err) };
+  }
+}
+
+/** @deprecated use handleStageModalIfPresent */
+async function dismissStageModalIfPresent(tabId) {
+  return handleStageModalIfPresent(tabId, state.chatgptTabId);
 }
 
 /**
@@ -516,12 +704,28 @@ async function waitForNextAnnotationTask(
       const liveTimer = isLiveTaskTimer(timer) || isLiveTaskTimer({ text: page?.timerText });
       const contentLive = Boolean(page?.promptPreview) && Boolean(page?.imagesPresent);
 
+      // Training stage-update modal: paste text to ChatGPT, then dismiss.
+      if (page?.stageModal) {
+        const handled = await handleStageModalIfPresent(tabId, state.chatgptTabId);
+        if (handled?.dismissed || handled?.pasted) {
+          clickedOk = true;
+          lastClickAt = Date.now();
+        }
+        await sleep(1500);
+        continue;
+      }
+
       if (Date.now() - lastLogAt > 8000) {
         lastLogAt = Date.now();
         log(
           `Wait-next: timer="${timer?.text || page?.timerText || ""}" modal=${Boolean(timer?.modalVisible)} live=${liveTimer} content=${contentLive} fpChanged=${fpChanged}`
         );
-        if (state.phase !== "skip_expire" && state.phase !== "next") {
+        if (
+          state.phase !== "skip_expire" &&
+          state.phase !== "skip_short_timer" &&
+          state.phase !== "next" &&
+          state.phase !== "stale_recover"
+        ) {
           setPhase(
             "prepare_reload",
             `Waiting for new task after OK… ${timer?.text || page?.timerText || ""}`
@@ -549,11 +753,12 @@ async function waitForNextAnnotationTask(
         };
       }
 
-      const stillExpired =
-        Boolean(timer?.modalVisible) && !liveTimer && !contentLive;
+      // Modal up and no live countdown → always click OK, even if prompt/images
+      // linger under the dialog (contentLive used to block the click forever).
+      const needsExpireOk =
+        Boolean(timer?.modalVisible || page?.modalVisible) && !liveTimer;
 
-      if (stillExpired) {
-        // Click OK only (no reload). Avoid hammering the button every loop.
+      if (needsExpireOk) {
         if (Date.now() - lastClickAt > 5000) {
           const dismissed = await sendToTab(
             tabId,
@@ -564,7 +769,11 @@ async function waitForNextAnnotationTask(
           if (dismissed?.dismissed) {
             clickedOk = true;
             lastClickAt = Date.now();
-            log('Clicked Task Expired "OK" — waiting for site to update (no forced reload)');
+            log(
+              'Clicked Task Expired "OK" — waiting for site to update (no forced reload)'
+            );
+          } else if (dismissed?.reason) {
+            log(`Expire OK not clicked: ${dismissed.reason}`, "warn");
           }
         }
         await sleep(2000);
@@ -972,6 +1181,7 @@ function formatImageLinksPrompt(linkItems, prompt) {
  * Clear composer and paste image URLs + prompt as text (no attachments).
  */
 async function pastePromptAndImageLinks(gptId, prompt, linkItems) {
+  await ensureChatgptIdleForPaste(gptId, { label: "links paste" });
   const clear = await sendToTab(
     gptId,
     "CHATGPT_CLEAR_COMPOSER",
@@ -1076,7 +1286,47 @@ function formatZipPrompt(members, prompt) {
   );
 }
 
+/**
+ * Never paste/clear/send while ChatGPT is thinking/streaming.
+ * Wait for idle first; fail (or throw) if it stays busy.
+ */
+async function ensureChatgptIdleForPaste(
+  gptId,
+  { timeoutMs = 180000, label = "paste", hardFail = true } = {}
+) {
+  assertRunning();
+  setPhase("paste", `Waiting for ChatGPT to finish before ${label}…`);
+  const idle = await sendToTab(
+    gptId,
+    "CHATGPT_WAIT_IDLE",
+    { timeoutMs },
+    {
+      retries: 1,
+      timeoutMs: Math.max(timeoutMs + 15000, 60000),
+      injectTimeoutMs: 12000,
+    }
+  ).catch((err) => ({
+    ok: false,
+    reason: String(err?.message || err),
+  }));
+
+  if (idle?.ok) {
+    if ((idle.waitedMs || 0) > 500) {
+      log(`ChatGPT idle after ${Math.round((idle.waitedMs || 0) / 1000)}s — starting ${label}`);
+    }
+    return { ok: true, waitedMs: idle.waitedMs || 0 };
+  }
+
+  const reason =
+    idle?.reason ||
+    `ChatGPT stayed busy — cannot ${label} until the current reply finishes`;
+  log(reason, "warn");
+  if (hardFail) throw new Error(reason);
+  return { ok: false, reason };
+}
+
 async function pastePromptAndZip(gptId, prompt, zipFile) {
+  await ensureChatgptIdleForPaste(gptId, { label: "zip attach" });
   const clear = await sendToTab(
     gptId,
     "CHATGPT_CLEAR_COMPOSER",
@@ -1095,42 +1345,59 @@ async function pastePromptAndZip(gptId, prompt, zipFile) {
   }
 
   setPhase("paste", `Attaching ${ZIP_TASK_FILENAME} to ChatGPT…`);
-  const beforeSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
-    retries: 1,
-    timeoutMs: 10000,
-    injectTimeoutMs: 8000,
-  }).catch(() => null);
-  const beforeCount = beforeSnap?.attachmentCount ?? 0;
+  let result = null;
+  let attachmentCount = 0;
 
-  let result = await sendToTab(
-    gptId,
-    "CHATGPT_ATTACH_IMAGE",
-    {
-      base64: zipFile.base64,
-      mime: zipFile.mime || "application/zip",
-      filename: zipFile.filename || ZIP_TASK_FILENAME,
-    },
-    { retries: 1, retryDelayMs: 1000, timeoutMs: 90000, injectTimeoutMs: 15000 }
-  );
-
-  if (!result?.ok) {
-    log(`Content-script zip attach failed — MAIN-world inject…`, "warn");
-    try {
-      result = await attachImageViaMainWorld(gptId, zipFile, beforeCount);
-    } catch (err) {
-      result = {
-        ok: false,
-        reason: `MAIN-world zip attach error: ${err?.message || err}`,
-      };
+  for (let attempt = 1; attempt <= ATTACH_MAX_ATTEMPTS; attempt++) {
+    assertRunning();
+    const beforeSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
+      retries: 1,
+      timeoutMs: 10000,
+      injectTimeoutMs: 8000,
+    }).catch(() => null);
+    const beforeCount = beforeSnap?.attachmentCount ?? 0;
+    if (beforeCount >= 1) {
+      result = { ok: true, method: "already-present", attachmentCount: beforeCount };
+      attachmentCount = beforeCount;
+      break;
     }
+
+    result = await sendToTab(
+      gptId,
+      "CHATGPT_ATTACH_IMAGE",
+      {
+        base64: zipFile.base64,
+        mime: zipFile.mime || "application/zip",
+        filename: zipFile.filename || ZIP_TASK_FILENAME,
+      },
+      { retries: 1, retryDelayMs: 1000, timeoutMs: 90000, injectTimeoutMs: 15000 }
+    );
+
+    if (!result?.ok) {
+      log(
+        `Zip attach failed (try ${attempt}/${ATTACH_MAX_ATTEMPTS}) — MAIN-world inject…`,
+        "warn"
+      );
+      try {
+        result = await attachImageViaMainWorld(gptId, zipFile, beforeCount);
+      } catch (err) {
+        result = {
+          ok: false,
+          reason: `MAIN-world zip attach error: ${err?.message || err}`,
+        };
+      }
+    }
+
+    const afterSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
+      retries: 1,
+      timeoutMs: 10000,
+      injectTimeoutMs: 8000,
+    }).catch(() => null);
+    attachmentCount = afterSnap?.attachmentCount ?? result?.attachmentCount ?? 0;
+    if (result?.ok && attachmentCount >= 1) break;
+    if (attempt < ATTACH_MAX_ATTEMPTS) await sleep(800);
   }
 
-  const afterSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
-    retries: 1,
-    timeoutMs: 10000,
-    injectTimeoutMs: 8000,
-  }).catch(() => null);
-  const attachmentCount = afterSnap?.attachmentCount ?? result?.attachmentCount ?? 0;
   if (!result?.ok || attachmentCount < 1) {
     return {
       ok: false,
@@ -1378,6 +1645,7 @@ async function attachImageViaMainWorld(tabId, img, beforeCount) {
  * Paste images one-at-a-time so no single tabs.sendMessage carries the full set.
  */
 async function pastePromptAndImages(gptId, prompt, images) {
+  await ensureChatgptIdleForPaste(gptId, { label: "files paste" });
   const clear = await sendToTab(
     gptId,
     "CHATGPT_CLEAR_COMPOSER",
@@ -1799,7 +2067,7 @@ async function ensureTabs() {
     });
     state.pageStatus = status;
     if (status?.progress) syncMaxTasksFromProgress(status.progress);
-    if (status?.progress?.completed != null) {
+    if (status?.progress?.useAsMaxTasks && status?.progress?.completed != null) {
       state.taskIndex = Math.min(
         maxTasksCap(),
         Math.max(0, status.progress.completed)
@@ -1923,13 +2191,22 @@ async function prepareSession() {
 
   if (status.progress) syncMaxTasksFromProgress(status.progress);
 
-  if (status.progress?.completed != null && Number.isFinite(status.progress.completed)) {
-    // Prefer page-detected progress when available
+  // Only sync completed from overall HIT/training/exam counters — never from
+  // stage-local "task 2 of 5" (useAsMaxTasks:false), which would rewind the index.
+  if (
+    status.progress?.useAsMaxTasks &&
+    status.progress?.completed != null &&
+    Number.isFinite(status.progress.completed)
+  ) {
     state.taskIndex = Math.min(maxTasksCap(), Math.max(0, status.progress.completed));
     log(
       `Detected page progress: Task ${status.progress.current}/${status.progress.total} → completed ${state.taskIndex}`
     );
     emit();
+  } else if (status.progress && !status.progress.useAsMaxTasks) {
+    log(
+      `Stage-local progress ignored for completed count (${status.progress.source || "stage"}); using ${state.taskIndex}`
+    );
   } else {
     log(`Using completed count from side panel: ${state.taskIndex}`);
   }
@@ -1972,6 +2249,175 @@ function assertRunning() {
   if (state.stopRequested) throw new Error("Stopped by user");
 }
 
+function formatRemaining(ms) {
+  const sec = Math.max(0, Math.round(Number(ms) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
+/**
+ * ChatGPT needs ~2 minutes. If this task's expire timer is shorter, do not
+ * start extract/paste — wait for expire, click the modal OK, then the next pair.
+ */
+async function skipTaskIfTimerTooShort(annId) {
+  const timer = await sendToTab(annId, "ANNOTATION_TIMER", undefined, {
+    retries: 1,
+    timeoutMs: 8000,
+    injectTimeoutMs: 8000,
+  }).catch(() => null);
+  const page = await sendToTab(annId, "ANNOTATION_PAGE_STATUS", undefined, {
+    retries: 1,
+    timeoutMs: 8000,
+    injectTimeoutMs: 8000,
+  }).catch(() => null);
+
+  if (timer?.expired || timer?.modalVisible || page?.expired || page?.modalVisible) {
+    log("Task already expired at start — click OK and wait for next pair", "warn");
+    setPhase("skip_short_timer", "Expired task — clicking OK, waiting for next…");
+    await showTabForPhase("skip_short_timer");
+    const beforeFp =
+      page?.fingerprint ||
+      (await sendToTab(annId, "ANNOTATION_FINGERPRINT").catch(() => null))?.fingerprint ||
+      `expired-${Date.now()}`;
+    try {
+      await sendToTab(annId, "ANNOTATION_DISMISS_EXPIRE", undefined, {
+        retries: 2,
+        timeoutMs: 8000,
+        injectTimeoutMs: 8000,
+      });
+      log('Clicked Task Expired "OK"');
+    } catch (err) {
+      log(`Expire OK click: ${err?.message || err}`, "warn");
+    }
+    const wait = await waitForNextAnnotationTask(annId, beforeFp, 16 * 60 * 1000, {
+      requireChange: true,
+    });
+    if (!wait?.ok) {
+      throw new Error(wait?.reason || "New task did not appear after expire OK");
+    }
+    log("New task loaded after expire OK (short/expired skip)");
+    return { skipped: true, remainingMs: 0 };
+  }
+
+  // Unknown timer text → do not invent "0s left" (that caused endless skip loops).
+  if (timer?.remainingKnown === false || timer?.remainingMs == null) {
+    log("Timer remaining unknown — continuing (will re-check before select/submit)");
+    return { skipped: false, remainingMs: null };
+  }
+  const remainingMs = Number(timer.remainingMs);
+  if (!Number.isFinite(remainingMs)) {
+    return { skipped: false, remainingMs: null };
+  }
+  if (remainingMs >= TASK_MIN_REMAINING_MS) {
+    log(
+      `Timer OK: ${formatRemaining(remainingMs)} left (≥ ${formatRemaining(TASK_MIN_REMAINING_MS)})`
+    );
+    return { skipped: false, remainingMs };
+  }
+
+  log(
+    `Only ${formatRemaining(remainingMs)} left (< ${formatRemaining(TASK_MIN_REMAINING_MS)}) — skip this task; wait expire → OK → next`,
+    "warn"
+  );
+  setPhase(
+    "skip_short_timer",
+    `Timer ${formatRemaining(remainingMs)} < 2m — waiting to expire, then OK…`
+  );
+  await showTabForPhase("skip_short_timer");
+
+  const beforeFp =
+    page?.fingerprint ||
+    (await sendToTab(annId, "ANNOTATION_FINGERPRINT").catch(() => null))?.fingerprint ||
+    `short-${Date.now()}`;
+
+  // Wait until this short task expires; waitForNextAnnotationTask clicks OK
+  // when the modal appears, then waits for the next live pair.
+  const wait = await waitForNextAnnotationTask(annId, beforeFp, 16 * 60 * 1000, {
+    requireChange: true,
+  });
+  if (!wait?.ok) {
+    throw new Error(
+      wait?.reason || "New task did not appear after skipping short-timer task"
+    );
+  }
+  if (wait.clickedOk) {
+    log('Confirmed Task Expired "OK" was clicked during short-timer skip');
+  }
+  log(
+    `Skipped short-timer task — new pair ready after ${Math.round((wait.waitedMs || 0) / 1000)}s`
+  );
+  return { skipped: true, remainingMs };
+}
+
+/**
+ * Mid-flow / post-answer: annotation task gone or replaced.
+ * Never submit the ChatGPT answer — dismiss expire OK if needed, wait next.
+ */
+async function discardAndAdvanceToNextTask(annId, reason, detail = {}) {
+  const staleFp =
+    detail.fingerprint ||
+    detail.page?.fingerprint ||
+    detail.expectedFingerprint ||
+    `stale-${Date.now()}`;
+  log(`Stale/expired task (${reason}): not submitting — advance to next live pair`, "warn");
+  setPhase("stale_recover", "Task expired/changed — clicking OK if needed, waiting…");
+  await showTabForPhase("stale_recover");
+
+  if (detail.expired || detail.page?.expired || detail.page?.modalVisible) {
+    try {
+      const dismissed = await sendToTab(annId, "ANNOTATION_DISMISS_EXPIRE", undefined, {
+        retries: 2,
+        timeoutMs: 8000,
+        injectTimeoutMs: 8000,
+      });
+      if (dismissed?.dismissed) log('Clicked Task Expired "OK" (stale recover)');
+    } catch (err) {
+      log(`Expire OK during recover: ${err?.message || err}`, "warn");
+    }
+  }
+
+  const wait = await waitForNextAnnotationTask(annId, staleFp, 16 * 60 * 1000, {
+    requireChange: true,
+  });
+  if (!wait?.ok) {
+    throw new Error(
+      wait?.reason || "Could not reach a new live task after discarding stale work"
+    );
+  }
+  if (wait.clickedOk) log('Confirmed expire "OK" during stale recover');
+  log("New live task ready after discard");
+  state.lastReply = null;
+  state.lastParse = null;
+  state.parseAttempts = 0;
+  emit();
+}
+
+async function probeAnnotationStillCurrent(annId, expectedFingerprint) {
+  const page = await sendToTab(annId, "ANNOTATION_PAGE_STATUS", undefined, {
+    retries: 1,
+    timeoutMs: 8000,
+    injectTimeoutMs: 8000,
+  }).catch(() => null);
+  if (page?.expired || page?.modalVisible) {
+    return { ok: false, expired: true, page, fingerprint: page?.fingerprint };
+  }
+  if (
+    expectedFingerprint &&
+    page?.fingerprint &&
+    page.fingerprint !== expectedFingerprint
+  ) {
+    return {
+      ok: false,
+      changed: true,
+      page,
+      fingerprint: page.fingerprint,
+      expectedFingerprint,
+    };
+  }
+  return { ok: true, page, fingerprint: page?.fingerprint };
+}
+
 async function runOneTask({ preserveParseAttempts = false } = {}) {
   assertRunning();
   const annId = state.annotationTabId;
@@ -2011,6 +2457,21 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
       retryDepth: 0,
       previousFeedbackText: null,
     });
+  }
+
+  // Training/exam stage-update modal blocks extract/select until dismissed.
+  {
+    const stage = await dismissStageModalIfPresent(annId);
+    if (stage?.dismissed) {
+      // Modal may swap the underlying sample — restart cleanly on the new stage.
+      return runOneTask();
+    }
+  }
+
+  // Too little expire time left for a ~2min ChatGPT run → skip this pair.
+  const timerGate = await skipTaskIfTimerTooShort(annId);
+  if (timerGate.skipped) {
+    return runOneTask();
   }
 
   setPhase(
@@ -2068,6 +2529,19 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
     images = await buildImagePayload(extract, annId);
   }
 
+  // Expire during capture/zip: abort before burning a ChatGPT paste.
+  {
+    const mid = await probeAnnotationStillCurrent(annId, extract.fingerprint);
+    if (!mid.ok) {
+      await discardAndAdvanceToNextTask(
+        annId,
+        mid.expired ? "expired during image capture" : "changed during image capture",
+        { ...mid, expectedFingerprint: extract.fingerprint }
+      );
+      return runOneTask();
+    }
+  }
+
   // Step 1: paste into ChatGPT
   assertRunning();
   setPhase("paste", "Connecting to ChatGPT…");
@@ -2083,22 +2557,9 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
     );
   }
 
+  // All paste helpers wait for idle themselves; log intent here.
   if (ready?.busy) {
-    setPhase("paste", "Waiting for ChatGPT to finish current reply…");
-    log("ChatGPT still generating — waiting for idle before paste (will not send into a busy chat)");
-    const idle = await sendToTab(
-      gptId,
-      "CHATGPT_WAIT_IDLE",
-      { timeoutMs: 180000 },
-      { retries: 1, timeoutMs: 190000, injectTimeoutMs: 12000 }
-    );
-    if (!idle?.ok) {
-      throw new Error(
-        idle?.reason ||
-          "ChatGPT stayed busy. Stop/wait for the current reply, then Start again."
-      );
-    }
-    log(`ChatGPT idle after ${Math.round((idle.waitedMs || 0) / 1000)}s`);
+    log("ChatGPT still generating — will wait for idle before paste", "warn");
   }
 
   assertRunning();
@@ -2401,47 +2862,131 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
     return { skipped: true };
   }
 
+  async function ensureAnswerMatchesCurrentTask(stage) {
+    const gate = await probeAnnotationStillCurrent(annId, extract.fingerprint);
+    if (!gate.ok) {
+      log(
+        `Task ${gate.expired ? "expired" : "changed"} before ${stage} — discarding ChatGPT answer`,
+        "warn"
+      );
+      return gate;
+    }
+    const page = gate.page;
+    if (
+      extract.progressCompleted != null &&
+      page?.progress?.useAsMaxTasks &&
+      page?.progress?.completed != null &&
+      Number(page.progress.completed) !== Number(extract.progressCompleted)
+    ) {
+      log(
+        `HIT progress moved before ${stage} (${extract.progressCompleted} → ${page.progress.completed}) — restarting`,
+        "warn"
+      );
+      return { ok: false, changed: true, page };
+    }
+    return { ok: true, page };
+  }
+
+  async function recoverFromStaleAnswer(reason, detail = {}) {
+    await discardAndAdvanceToNextTask(annId, reason, {
+      ...detail,
+      fingerprint: detail.fingerprint || extract.fingerprint,
+      expectedFingerprint: extract.fingerprint,
+    });
+    return runOneTask();
+  }
+
   assertRunning();
+  {
+    const gate = await ensureAnswerMatchesCurrentTask("select");
+    if (!gate.ok) {
+      return recoverFromStaleAnswer(
+        gate.expired ? "expired before select" : "task changed before select",
+        gate
+      );
+    }
+  }
   setPhase("select", `Selecting ${choiceLabel(parsed.choice)} on annotation page…`);
   await showTabForPhase("select");
-  const sel = await sendToTab(annId, "ANNOTATION_SELECT", { choice: parsed.choice });
+  const sel = await sendToTab(annId, "ANNOTATION_SELECT", {
+    choice: parsed.choice,
+    expectedFingerprint: extract.fingerprint,
+  });
+  if (sel?.changed || sel?.expired) {
+    return recoverFromStaleAnswer(
+      sel.expired ? "expired at select" : "task changed at select",
+      sel
+    );
+  }
   if (!sel?.ok || sel?.selected === false) {
     throw new Error(sel?.reason || "select failed — Image 1/2 pick button not set");
   }
   log(
     `Selected ${choiceLabel(parsed.choice)}` +
       (sel.label ? ` (${sel.label})` : "") +
-      (sel.category ? ` category=${sel.category}` : "")
+      (sel.category ? ` category=${sel.category}` : "") +
+      " (task fingerprint verified)"
   );
 
   if (state.mode === MODES.STEP) {
     setPhase("confirm_select", `Confirm selection ${choiceLabel(parsed.choice)}`);
-    const action = await waitForConfirm("select", {
-      choice: parsed.choice,
-      choiceLabel: choiceLabel(parsed.choice),
-    });
+    const action = await waitForConfirm(
+      "select",
+      {
+        choice: parsed.choice,
+        choiceLabel: choiceLabel(parsed.choice),
+      },
+      { annId, expectedFingerprint: extract.fingerprint }
+    );
+    if (action === "stale") {
+      return recoverFromStaleAnswer("expired/changed during select confirm");
+    }
     if (action === "retry") return runOneTask();
     if (action === "stop") throw new Error("Stopped by user");
   }
 
   if (state.mode === MODES.STEP || state.mode === MODES.HALF) {
     setPhase("confirm_submit", "Confirm to Submit and continue.");
-    const action = await waitForConfirm("submit", {
-      choice: parsed.choice,
-      choiceLabel: choiceLabel(parsed.choice),
-      confidence: parsed.confidence,
-    });
+    const action = await waitForConfirm(
+      "submit",
+      {
+        choice: parsed.choice,
+        choiceLabel: choiceLabel(parsed.choice),
+        confidence: parsed.confidence,
+      },
+      { annId, expectedFingerprint: extract.fingerprint }
+    );
+    if (action === "stale") {
+      return recoverFromStaleAnswer("expired/changed during submit confirm");
+    }
     if (action === "stop") throw new Error("Stopped by user");
     if (action === "retry") return runOneTask();
   }
 
   assertRunning();
+  {
+    const gate = await ensureAnswerMatchesCurrentTask("submit");
+    if (!gate.ok) {
+      return recoverFromStaleAnswer(
+        gate.expired ? "expired before submit" : "task changed before submit",
+        gate
+      );
+    }
+  }
   setPhase("submit", "Submitting…");
   const fpBefore = extract.fingerprint;
   let submittedChoice = parsed.choice;
-  const sub = await sendToTab(annId, "ANNOTATION_SUBMIT");
+  const sub = await sendToTab(annId, "ANNOTATION_SUBMIT", {
+    expectedFingerprint: extract.fingerprint,
+  });
+  if (sub?.changed || sub?.expired) {
+    return recoverFromStaleAnswer(
+      sub.expired ? "expired at submit" : "task changed at submit",
+      sub
+    );
+  }
   if (!sub?.ok) throw new Error(sub?.reason || "submit failed");
-  log("Submitted");
+  log("Submitted (verified same task as ChatGPT answer)");
 
   return handleAfterSubmit({
     annId,
@@ -2462,6 +3007,7 @@ async function waitForTrainingNextSettled(annId, fpAtFeedback, timeoutMs = 12000
   while (Date.now() - start < timeoutMs) {
     assertRunning();
     try {
+      await dismissStageModalIfPresent(annId);
       const fb = await sendToTab(annId, "ANNOTATION_FEEDBACK", undefined, {
         retries: 1,
         timeoutMs: 4000,
@@ -2509,14 +3055,13 @@ async function pasteFeedbackToChatgpt(gptId, feedbackText, { waitReply = false }
     return { ok: false, reason: `ChatGPT not ready: ${err?.message || err}` };
   }
 
-  const idle = await sendToTab(
-    gptId,
-    "CHATGPT_WAIT_IDLE",
-    { timeoutMs: 120000 },
-    { retries: 1, timeoutMs: 130000, injectTimeoutMs: 12000 }
-  ).catch(() => null);
-  if (idle && idle.ok === false) {
-    log(`ChatGPT busy before feedback paste: ${idle.reason || "busy"}`, "warn");
+  const idle = await ensureChatgptIdleForPaste(gptId, {
+    timeoutMs: 180000,
+    label: "feedback paste",
+    hardFail: false,
+  });
+  if (!idle?.ok) {
+    return { ok: false, reason: idle?.reason || "ChatGPT stayed busy before feedback paste" };
   }
 
   const paste = await sendToTab(
@@ -2551,12 +3096,11 @@ async function pasteFeedbackToChatgpt(gptId, feedbackText, { waitReply = false }
       { retries: 1, timeoutMs: 260000, injectTimeoutMs: 15000 }
     ).catch(() => null);
   } else {
-    await sendToTab(
-      gptId,
-      "CHATGPT_WAIT_IDLE",
-      { timeoutMs: 180000 },
-      { retries: 1, timeoutMs: 190000, injectTimeoutMs: 12000 }
-    ).catch(() => null);
+    await ensureChatgptIdleForPaste(gptId, {
+      timeoutMs: 180000,
+      label: "after feedback send",
+      hardFail: false,
+    });
   }
 
   log(`Training feedback pasted to ChatGPT (${text.length} chars)`);
@@ -2632,6 +3176,8 @@ async function handleAfterSubmit({
       throw new Error(clicked?.reason || "To the next task button missing");
     }
     log("Clicked To the next task!");
+    // Completing a stage often opens a stage-update modal before the next sample.
+    await dismissStageModalIfPresent(annId);
 
     const settled = await waitForTrainingNextSettled(annId, fpAtFeedback, 120000);
     if (!settled?.ok) {
@@ -2671,9 +3217,23 @@ async function handleAfterSubmit({
     }
 
     assertRunning();
+    const fpRetry =
+      (await sendToTab(annId, "ANNOTATION_FINGERPRINT").catch(() => null))?.fingerprint ||
+      fpBefore;
     setPhase("select", `Wrong answer — selecting ${choiceLabel(nextChoice)}…`);
     await showTabForPhase("select");
-    const sel = await sendToTab(annId, "ANNOTATION_SELECT", { choice: nextChoice });
+    const sel = await sendToTab(annId, "ANNOTATION_SELECT", {
+      choice: nextChoice,
+      expectedFingerprint: fpRetry,
+    });
+    if (sel?.changed || sel?.expired) {
+      await discardAndAdvanceToNextTask(
+        annId,
+        sel.expired ? "expired during training retry select" : "changed during training retry",
+        sel
+      );
+      return { skipped: true };
+    }
     if (!sel?.ok || sel?.selected === false) {
       throw new Error(sel?.reason || "retry select failed");
     }
@@ -2681,18 +3241,37 @@ async function handleAfterSubmit({
 
     if (state.mode === MODES.STEP || state.mode === MODES.HALF) {
       setPhase("confirm_submit", `Confirm retry submit ${choiceLabel(nextChoice)}?`);
-      const action = await waitForConfirm("submit", {
-        choice: nextChoice,
-        choiceLabel: choiceLabel(nextChoice),
-        confidence: "Training retry",
-      });
+      const action = await waitForConfirm(
+        "submit",
+        {
+          choice: nextChoice,
+          choiceLabel: choiceLabel(nextChoice),
+          confidence: "Training retry",
+        },
+        { annId, expectedFingerprint: fpRetry }
+      );
+      if (action === "stale") {
+        await discardAndAdvanceToNextTask(annId, "expired during training retry confirm", {
+          expectedFingerprint: fpRetry,
+        });
+        return { skipped: true };
+      }
       if (action === "stop") throw new Error("Stopped by user");
     }
 
     assertRunning();
     setPhase("submit", "Resubmitting corrected training answer…");
-    const fpRetry = (await sendToTab(annId, "ANNOTATION_FINGERPRINT"))?.fingerprint || fpBefore;
-    const sub2 = await sendToTab(annId, "ANNOTATION_SUBMIT");
+    const sub2 = await sendToTab(annId, "ANNOTATION_SUBMIT", {
+      expectedFingerprint: fpRetry,
+    });
+    if (sub2?.changed || sub2?.expired) {
+      await discardAndAdvanceToNextTask(
+        annId,
+        sub2.expired ? "expired during training retry submit" : "changed during training retry submit",
+        sub2
+      );
+      return { skipped: true };
+    }
     if (!sub2?.ok) throw new Error(sub2?.reason || "retry submit failed");
     log("Resubmitted after wrong training feedback");
 
@@ -2773,7 +3352,7 @@ async function runLoop() {
       const fresh = await probeAnnotationStatus();
       if (fresh?.progress) syncMaxTasksFromProgress(fresh.progress);
       const p = fresh?.progress;
-      if (p && Number.isFinite(p.completed)) {
+      if (p?.useAsMaxTasks && Number.isFinite(p.completed)) {
         log(`Next task on page: Task ${p.current}/${p.total} (done ${p.completed})`);
         if (p.completed !== state.taskIndex) {
           log(
@@ -2783,6 +3362,10 @@ async function runLoop() {
           state.taskIndex = Math.min(maxTasksCap(), Math.max(0, p.completed));
           emit();
         }
+      } else if (p && !p.useAsMaxTasks) {
+        log(
+          `Next stage-local progress ${p.current}/${p.stageTotal || "?"} ignored for completed sync`
+        );
       }
 
       if (state.taskIndex >= maxTasksCap()) break;
@@ -2800,6 +3383,11 @@ async function runLoop() {
     state.running = false;
     state.pendingConfirm = null;
     const msg = String(err?.message || err);
+    if (/stopped by user/i.test(msg) || state.stopRequested) {
+      setPhase("idle", "Stopped");
+      log("Stopped — all further paste/select/submit cancelled");
+      return;
+    }
     setPhase("error", msg);
     log(msg, "error");
     await notify("Mindrift Assistant — needs you", msg);
@@ -2868,9 +3456,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         state.stopRequested = true;
         resolveConfirm("stop");
         state.running = false;
-        setPhase("idle", "Stopped");
-        log("Stop requested");
-        return { ok: true };
+        setPhase("idle", "Stopped — aborting in-flight work");
+        log("Stop requested — aborting waits/pastes");
+        // Best-effort: a paste already mid-flight in ChatGPT may still land;
+        // clear the composer so a late attach does not sit ready to send.
+        const gptId = state.chatgptTabId;
+        if (gptId) {
+          sendToTab(gptId, "CHATGPT_CLEAR_COMPOSER", undefined, {
+            retries: 1,
+            timeoutMs: 8000,
+            injectTimeoutMs: 8000,
+            ignoreStop: true,
+          }).catch(() => {});
+        }
+        return { ok: true, state: publicState() };
       }
       case MSG.CONFIRM: {
         resolveConfirm(payload?.action || "confirm");
