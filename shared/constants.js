@@ -24,7 +24,7 @@ export const TASK_TYPE_LABELS = {
 /**
  * How images are given to ChatGPT.
  * - files: attach captured image bytes (original quality; hits upload limits)
- * - links: capture → rehost on Cloudflare R2 → paste public https URLs
+ * - links: capture → rehost via GitHub Raw → paste public https URLs
  */
 export const IMAGE_INPUT = {
   FILES: "files",
@@ -39,18 +39,16 @@ export const IMAGE_INPUT_LABELS = {
 };
 
 /**
- * Cloudflare R2 (Links rehost).
- * Public reads via r2.dev; uploads via S3-compatible API (SigV4).
+ * GitHub Raw (Links rehost).
+ * Upload via Contents API → public raw.githubusercontent.com URL.
+ * Token is stored in chrome.storage.local (side panel), not in source.
  */
-export const R2_ACCOUNT_ID = "e13da274347cce93d8d0c882f06bc400";
-export const R2_BUCKET = "mindrift-images";
-export const R2_PUBLIC_BASE_URL =
-  "https://pub-e9242473ee1242aea5c53a8ff8bfff50.r2.dev";
-export const R2_ACCESS_KEY_ID = "bbd6800d916d8a96f53ea2a716375e12";
-export const R2_SECRET_ACCESS_KEY =
-  "94b16195cab330704fbbf0539ce70207ec91a7446de6d36ab87b20b87fb2c0b7";
-export const R2_S3_ENDPOINT = `https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
-export const R2_REGION = "auto";
+export const GITHUB_OWNER = "rio-15";
+export const GITHUB_REPO = "mindrift-images";
+export const GITHUB_BRANCH = "main";
+export const GITHUB_API_BASE = "https://api.github.com";
+export const GITHUB_RAW_BASE = `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/${GITHUB_BRANCH}`;
+export const STORAGE_GITHUB_TOKEN = "githubToken";
 
 export const MAX_TASKS_PER_HIT = 20;
 
@@ -97,6 +95,7 @@ export const MSG = {
   SET_MODE: "SET_MODE",
   SET_TASK_TYPE: "SET_TASK_TYPE",
   SET_IMAGE_INPUT: "SET_IMAGE_INPUT",
+  SET_GITHUB_TOKEN: "SET_GITHUB_TOKEN",
   SET_COMPLETED: "SET_COMPLETED",
   PROBE_STATUS: "PROBE_STATUS",
   START: "START",

@@ -30,6 +30,8 @@ const els = {
   expiredState: $("expiredState"),
   timerState: $("timerState"),
   detectedTask: $("detectedTask"),
+  githubToken: $("githubToken"),
+  githubTokenHint: $("githubTokenHint"),
 };
 
 function formatChoice(choice, taskType) {
@@ -195,6 +197,20 @@ function render(state) {
     state.imageInput ||
     "—";
 
+  if (els.githubToken) {
+    els.githubToken.disabled = Boolean(state.running);
+    if (!els.githubToken.dataset.touched) {
+      els.githubToken.placeholder = state.githubTokenSet
+        ? "•••••••• (saved — paste to replace)"
+        : "ghp_… public_repo scope";
+    }
+  }
+  if (els.githubTokenHint) {
+    els.githubTokenHint.textContent = state.githubTokenSet
+      ? "Token saved for Links rehost"
+      : "Needed only for Links rehost";
+  }
+
   renderPageStatus(state.pageStatus);
 
   const taskType = state.taskType || DEFAULT_TASK_TYPE;
@@ -309,6 +325,32 @@ document.querySelectorAll('input[name="imageInput"]').forEach((input) => {
     render(res || (await send(MSG.GET_STATE)));
   });
 });
+
+async function saveGithubToken() {
+  if (!els.githubToken) return;
+  const token = els.githubToken.value.trim();
+  if (!token && !els.githubToken.dataset.touched) return;
+  els.githubToken.dataset.touched = "1";
+  const res = await send(MSG.SET_GITHUB_TOKEN, { token });
+  els.githubToken.value = "";
+  delete els.githubToken.dataset.touched;
+  render(res || (await send(MSG.GET_STATE)));
+}
+
+if (els.githubToken) {
+  els.githubToken.addEventListener("input", () => {
+    els.githubToken.dataset.touched = "1";
+  });
+  els.githubToken.addEventListener("change", () => {
+    saveGithubToken().catch(() => {});
+  });
+  els.githubToken.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      saveGithubToken().catch(() => {});
+    }
+  });
+}
 
 chrome.runtime.onMessage.addListener((message) => {
   if (message?.type === MSG.STATE_CHANGED) render(message.state);

@@ -81,6 +81,39 @@ header,
   gap: 6px;
 }
 
+.github-token {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.github-token .field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.github-token .field-label {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.github-token input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  padding: 7px 9px;
+  font: 12px/1.3 var(--font);
+}
+
+.github-token .hint {
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .mode {
   display: flex;
   align-items: center;

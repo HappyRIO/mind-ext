@@ -7,12 +7,12 @@ import {
   IMAGE_INPUT,
   DEFAULT_IMAGE_INPUT,
   IMAGE_INPUT_LABELS,
-  R2_BUCKET,
-  R2_PUBLIC_BASE_URL,
-  R2_ACCESS_KEY_ID,
-  R2_SECRET_ACCESS_KEY,
-  R2_S3_ENDPOINT,
-  R2_REGION,
+  GITHUB_OWNER,
+  GITHUB_REPO,
+  GITHUB_BRANCH,
+  GITHUB_API_BASE,
+  GITHUB_RAW_BASE,
+  STORAGE_GITHUB_TOKEN,
   MAX_TASKS_PER_HIT,
   IMAGE_LOAD_MIN_MS,
   IMAGE_LOAD_MAX_MS,
@@ -34,6 +34,7 @@ const state = {
   mode: DEFAULT_MODE,
   taskType: DEFAULT_TASK_TYPE,
   imageInput: DEFAULT_IMAGE_INPUT,
+  githubToken: "",
   running: false,
   phase: "idle",
   status: "Idle",
@@ -70,6 +71,7 @@ function publicState() {
     taskTypeLabel: TASK_TYPE_LABELS[state.taskType] || state.taskType,
     imageInput: state.imageInput,
     imageInputLabel: IMAGE_INPUT_LABELS[state.imageInput] || state.imageInput,
+    githubTokenSet: Boolean(state.githubToken),
     running: state.running,
     phase: state.phase,
     status: state.status,
@@ -208,7 +210,12 @@ function sleep(ms) {
 }
 
 async function loadPersisted() {
-  const data = await chrome.storage.local.get(["mode", "taskType", "imageInput"]);
+  const data = await chrome.storage.local.get([
+    "mode",
+    "taskType",
+    "imageInput",
+    STORAGE_GITHUB_TOKEN,
+  ]);
   if (data.mode && Object.values(MODES).includes(data.mode)) {
     state.mode = data.mode;
   }
@@ -218,6 +225,7 @@ async function loadPersisted() {
   if (data.imageInput && Object.values(IMAGE_INPUT).includes(data.imageInput)) {
     state.imageInput = data.imageInput;
   }
+  state.githubToken = String(data[STORAGE_GITHUB_TOKEN] || "").trim();
 }
 
 async function ensureOffscreen() {
@@ -796,15 +804,6 @@ function imageLinkLabel(filename, index, total, refsLen) {
   return `Image ${index + 1}`;
 }
 
-function base64ToBlob(base64, mime = "image/png") {
-  let b64 = String(base64 || "");
-  if (b64.includes(",")) b64 = b64.split(",").pop();
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return new Blob([bytes], { type: mime || "image/png" });
-}
-
 /** Keep host error logs readable (hosts sometimes return HTML error pages). */
 function shortHostError(text, fallback = "upload failed") {
   const raw = String(text || "").replace(/\s+/g, " ").trim();
@@ -816,132 +815,75 @@ function shortHostError(text, fallback = "upload failed") {
   return raw.slice(0, 160);
 }
 
-function toHex(buf) {
-  return [...new Uint8Array(buf)]
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-async function sha256Hex(data) {
-  const bytes =
-    typeof data === "string" ? new TextEncoder().encode(data) : data;
-  return toHex(await crypto.subtle.digest("SHA-256", bytes));
-}
-
-async function hmacSha256(key, data) {
-  const enc = new TextEncoder();
-  const keyBytes = typeof key === "string" ? enc.encode(key) : key;
-  const dataBytes = typeof data === "string" ? enc.encode(data) : data;
-  const cryptoKey = await crypto.subtle.importKey(
-    "raw",
-    keyBytes,
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  return new Uint8Array(
-    await crypto.subtle.sign("HMAC", cryptoKey, dataBytes)
-  );
-}
-
-async function awsSignatureKey(secret, dateStamp, region, service) {
-  const kDate = await hmacSha256(`AWS4${secret}`, dateStamp);
-  const kRegion = await hmacSha256(kDate, region);
-  const kService = await hmacSha256(kRegion, service);
-  return hmacSha256(kService, "aws4_request");
-}
-
 /**
- * PUT object to Cloudflare R2 via S3-compatible SigV4, return public r2.dev URL.
+ * Upload image to public GitHub repo via Contents API; return raw URL.
  */
-async function uploadViaR2(file, safeName) {
-  const accessKey = String(R2_ACCESS_KEY_ID || "").trim();
-  const secretKey = String(R2_SECRET_ACCESS_KEY || "").trim();
-  const bucket = String(R2_BUCKET || "").trim();
-  const endpoint = String(R2_S3_ENDPOINT || "").replace(/\/$/, "");
-  const publicBase = String(R2_PUBLIC_BASE_URL || "").replace(/\/$/, "");
-  if (!accessKey || !secretKey || !bucket || !endpoint || !publicBase) {
-    throw new Error("R2 credentials incomplete");
+async function uploadViaGithub(base64, safeName) {
+  if (!state.githubToken) {
+    const data = await chrome.storage.local.get(STORAGE_GITHUB_TOKEN);
+    state.githubToken = String(data[STORAGE_GITHUB_TOKEN] || "").trim();
+  }
+  const token = String(state.githubToken || "").trim();
+  const owner = String(GITHUB_OWNER || "").trim();
+  const repo = String(GITHUB_REPO || "").trim();
+  const branch = String(GITHUB_BRANCH || "main").trim();
+  if (!token || !owner || !repo) {
+    throw new Error(
+      "GitHub token missing — paste a PAT with public_repo in the side panel"
+    );
   }
 
-  const now = new Date();
-  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
-  const dateStamp = amzDate.slice(0, 8);
-  const region = R2_REGION || "auto";
-  const service = "s3";
-  const key = `hits/${dateStamp}/${Date.now()}-${Math.random()
+  let b64 = String(base64 || "");
+  if (b64.includes(",")) b64 = b64.split(",").pop();
+  // GitHub Contents API expects standard base64 without whitespace
+  b64 = b64.replace(/\s+/g, "");
+
+  const dateStamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+  const path = `hits/${dateStamp}/${Date.now()}-${Math.random()
     .toString(36)
     .slice(2, 8)}-${safeName}`;
-  const contentType = file.type || "image/png";
-  const body = new Uint8Array(await file.arrayBuffer());
-  const payloadHash = await sha256Hex(body);
+  const apiUrl = `${GITHUB_API_BASE}/repos/${owner}/${repo}/contents/${path
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/")}`;
 
-  const host = new URL(endpoint).host;
-  // Path-style S3 URI: /bucket/key (encode each key segment)
-  const canonicalUri =
-    `/${encodeURIComponent(bucket)}/` +
-    key
-      .split("/")
-      .map((part) => encodeURIComponent(part))
-      .join("/");
-  const canonicalHeaders = [
-    `content-type:${contentType}`,
-    `host:${host}`,
-    `x-amz-content-sha256:${payloadHash}`,
-    `x-amz-date:${amzDate}`,
-    "",
-  ].join("\n");
-  const signedHeaders = "content-type;host;x-amz-content-sha256;x-amz-date";
-  const canonicalRequest = [
-    "PUT",
-    canonicalUri,
-    "",
-    canonicalHeaders,
-    signedHeaders,
-    payloadHash,
-  ].join("\n");
-
-  const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
-  const stringToSign = [
-    "AWS4-HMAC-SHA256",
-    amzDate,
-    credentialScope,
-    await sha256Hex(canonicalRequest),
-  ].join("\n");
-
-  const signingKey = await awsSignatureKey(
-    secretKey,
-    dateStamp,
-    region,
-    service
-  );
-  const signature = toHex(await hmacSha256(signingKey, stringToSign));
-  const authorization =
-    `AWS4-HMAC-SHA256 Credential=${accessKey}/${credentialScope}, ` +
-    `SignedHeaders=${signedHeaders}, Signature=${signature}`;
-
-  const res = await fetch(`${endpoint}/${bucket}/${key}`, {
+  const res = await fetch(apiUrl, {
     method: "PUT",
     headers: {
-      "Content-Type": contentType,
-      "x-amz-content-sha256": payloadHash,
-      "x-amz-date": amzDate,
-      Authorization: authorization,
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "Content-Type": "application/json",
+      "User-Agent": "mindrift-extension",
     },
-    body,
+    body: JSON.stringify({
+      message: `rehost ${safeName}`,
+      content: b64,
+      branch,
+    }),
   });
+  const json = await res.json().catch(() => null);
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(shortHostError(text, `HTTP ${res.status}`));
+    throw new Error(
+      shortHostError(
+        json?.message || JSON.stringify(json || {}).slice(0, 200),
+        `HTTP ${res.status}`
+      )
+    );
   }
 
-  const url = `${publicBase}/${key}`;
-  return { url, host: "r2" };
+  const url =
+    json?.content?.download_url ||
+    `${String(GITHUB_RAW_BASE || "").replace(/\/$/, "")}/${path}`;
+  if (!/^https?:\/\//i.test(url)) {
+    throw new Error("GitHub missing public raw URL");
+  }
+  return { url, host: "github" };
 }
 
 async function ensureRehostUploadRules() {
-  // Strip extension Origin/Referer on R2 S3 uploads.
-  const hosts = [{ id: 9100, filter: "||r2.cloudflarestorage.com^" }];
+  // Strip extension Origin/Referer on GitHub API uploads.
+  const hosts = [{ id: 9100, filter: "||api.github.com^" }];
   const rules = hosts.map(({ id, filter }) => ({
     id,
     priority: 2,
@@ -967,22 +909,20 @@ async function ensureRehostUploadRules() {
   }
 }
 
-/** Upload to Cloudflare R2 and return a public https URL. */
+/** Upload to GitHub and return a public raw https URL. */
 async function uploadImageForLinks({ base64, mime, filename }) {
   let b64 = String(base64 || "");
   if (b64.includes(",")) b64 = b64.split(",").pop();
   if (!b64) throw new Error(`empty image data for ${filename || "image"}`);
 
   const safeName = String(filename || "image.png").replace(/[^\w.-]+/g, "_");
-  const blob = base64ToBlob(b64, mime || "image/png");
-  const file = new File([blob], safeName, { type: mime || "image/png" });
   assertRunning();
   try {
-    return await uploadViaR2(file, safeName);
+    return await uploadViaGithub(b64, safeName);
   } catch (err) {
-    const msg = shortHostError(err?.message || err, "R2 upload failed");
-    log(`Rehost via R2 failed (${safeName}): ${msg}`, "warn");
-    throw new Error(`R2 rehost failed for ${safeName} — ${msg}`);
+    const msg = shortHostError(err?.message || err, "GitHub upload failed");
+    log(`Rehost via GitHub failed (${safeName}): ${msg}`, "warn");
+    throw new Error(`GitHub rehost failed for ${safeName} — ${msg}`);
   }
 }
 
@@ -1001,7 +941,7 @@ async function buildRehostedLinkPayload(extract, annotationTabId) {
     const img = images[i];
     setPhase(
       "fetch_images",
-      `Rehosting image ${i + 1}/${images.length} (R2)…`
+      `Rehosting image ${i + 1}/${images.length} (GitHub Raw)…`
     );
     log(`Rehosting ${i + 1}/${images.length} (${img.filename})…`);
     const uploaded = await uploadImageForLinks(img);
@@ -2636,6 +2576,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           log(`Task type set to ${TASK_TYPE_LABELS[state.taskType] || state.taskType}`);
           emit();
         }
+        return publicState();
+      }
+      case MSG.SET_GITHUB_TOKEN: {
+        const token = String(payload?.token || "").trim();
+        state.githubToken = token;
+        await chrome.storage.local.set({ [STORAGE_GITHUB_TOKEN]: token });
+        log(token ? "GitHub token saved for Links rehost" : "GitHub token cleared");
+        emit();
         return publicState();
       }
       case MSG.SET_IMAGE_INPUT: {
