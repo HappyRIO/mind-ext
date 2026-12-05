@@ -2690,14 +2690,12 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
       .slice(0, 160);
     if (preview) log(`Unusable reply preview: ${preview}`, "warn");
 
-    // Incomplete / interim bubbles mean the model is still working — wait more
-    // instead of re-copying images from the annotation site.
-    if (
-      state.mode !== MODES.STEP &&
-      (state.parseAttempts || 0) < 1 &&
-      (reply?.interim || /no Winner\/Confidence/i.test(reply?.reason || ""))
-    ) {
-      state.parseAttempts = 1;
+    const stillWorking =
+      Boolean(reply?.interim) || Boolean(reply?.stillGenerating);
+
+    // Interim/thinking only — wait more; do not re-paste mid-stream.
+    // Do not bump parseAttempts here so nudge/re-paste can still run once.
+    if (state.mode !== MODES.STEP && (state.parseAttempts || 0) < 1 && stillWorking) {
       log(
         `ChatGPT reply unfinished (${reply?.reason || "incomplete"}) — waiting longer (no re-paste)…`,
         "warn"
@@ -2717,23 +2715,50 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
           injectTimeoutMs: 20000,
         }
       );
-      if (more?.ok) {
-        reply = more;
+      reply = more?.ok ? more : more || reply;
+    }
+
+    const finishedJunk =
+      !reply?.ok &&
+      (Boolean(reply?.finishedUnusable) ||
+        Boolean(reply?.feedbackEcho) ||
+        (/no Winner\/Confidence/i.test(reply?.reason || "") &&
+          !reply?.interim &&
+          !reply?.stillGenerating));
+
+    // Finished text without Winner/Confidence (often a training-feedback echo):
+    // nudge once, then full re-paste if needed.
+    if (
+      !reply?.ok &&
+      state.mode !== MODES.STEP &&
+      (state.parseAttempts || 0) < 1 &&
+      finishedJunk
+    ) {
+      state.parseAttempts = 1;
+      log(
+        `ChatGPT finished without Winner/Confidence` +
+          (reply?.feedbackEcho ? " (training-feedback echo)" : "") +
+          ` — nudging for answer format…`,
+        "warn"
+      );
+      const nudged = await nudgeChatgptForAnswer(gptId);
+      if (nudged?.ok) {
+        reply = nudged;
       } else {
-        throw new Error(
-          `${more?.reason || reply?.reason || "no reply"}` +
-            (more?.sawThinking || reply?.sawThinking ? " [saw Thinking]" : "") +
-            (more?.sawStreaming || reply?.sawStreaming ? " [saw streaming]" : "")
+        log(
+          `Nudge failed (${nudged?.reason || "no reply"}) — auto-retry paste+send once…`,
+          "warn"
         );
+        return runOneTask({ preserveParseAttempts: true });
       }
-    } else if (state.mode !== MODES.STEP && (state.parseAttempts || 0) < 1) {
+    } else if (!reply?.ok && state.mode !== MODES.STEP && (state.parseAttempts || 0) < 1) {
       state.parseAttempts = 1;
       log(
         `ChatGPT reply unusable (${reply?.reason || "no reply"}) — auto-retry paste+send once…`,
         "warn"
       );
       return runOneTask({ preserveParseAttempts: true });
-    } else {
+    } else if (!reply?.ok) {
       throw new Error(
         `${reply?.reason || "no reply"}` +
           (reply?.sawThinking ? " [saw Thinking]" : "") +
@@ -3035,15 +3060,78 @@ async function waitForTrainingNextSettled(annId, fpAtFeedback, timeoutMs = 12000
   return { ok: false, reason: "timeout waiting after To the next task" };
 }
 
+/**
+ * Text-only reminder when ChatGPT finished a turn without Winner/Confidence
+ * (common after training-feedback echoes).
+ */
+async function nudgeChatgptForAnswer(gptId) {
+  assertRunning();
+  setPhase("paste", "Nudging ChatGPT for Winner/Confidence…");
+  await showTabForPhase("paste");
+
+  const idle = await ensureChatgptIdleForPaste(gptId, {
+    timeoutMs: 120000,
+    label: "answer nudge",
+    hardFail: false,
+  });
+  if (!idle?.ok) {
+    return { ok: false, reason: idle?.reason || "ChatGPT stayed busy before nudge" };
+  }
+
+  const body = withEvalSuffix(
+    `Please answer the LATEST attached images/task only. Ignore prior training-feedback discussion.\n\n` +
+      `Start your reply with exactly these two lines:\n` +
+      `Winner: Image 1  (or Image 2 / Image A / Image B / Tie)\n` +
+      `Confidence: High  (or Extra High / Medium / Low / Extra Low)`
+  );
+
+  const paste = await sendToTab(
+    gptId,
+    "CHATGPT_PASTE_ONLY",
+    { prompt: body, images: [], pasteGapMs: 400 },
+    { retries: 2, timeoutMs: 60000, injectTimeoutMs: 15000 }
+  );
+  if (!paste?.ok) return { ok: false, reason: paste?.reason || "nudge paste failed" };
+
+  const before = await sendToTab(gptId, "CHATGPT_MESSAGE_COUNT", undefined, {
+    timeoutMs: 15000,
+    injectTimeoutMs: 15000,
+  });
+  const sent = await sendToTab(gptId, "CHATGPT_SEND", undefined, {
+    timeoutMs: 30000,
+    injectTimeoutMs: 15000,
+  });
+  if (!sent?.ok) return { ok: false, reason: sent?.reason || "nudge send failed" };
+
+  setPhase("wait_reply", "Waiting for nudged Winner/Confidence…");
+  const reply = await sendToTab(
+    gptId,
+    "CHATGPT_WAIT_REPLY",
+    {
+      previousCount: before?.messageCount ?? 0,
+      timeoutMs: CHAT_REPLY_TIMEOUT_MS,
+      hardTimeoutMs: CHAT_REPLY_HARD_TIMEOUT_MS,
+    },
+    {
+      retries: 1,
+      timeoutMs: Math.max(CHAT_REPLY_HARD_TIMEOUT_MS + 15000, 120000),
+      injectTimeoutMs: 20000,
+    }
+  );
+  if (reply?.ok) {
+    log(`Nudge produced answer (${reply.text?.length || 0} chars)`);
+  }
+  return reply || { ok: false, reason: "nudge produced no reply" };
+}
+
 /** Paste training-site feedback into ChatGPT for learning (text only). */
-async function pasteFeedbackToChatgpt(gptId, feedbackText, { waitReply = false } = {}) {
+async function pasteFeedbackToChatgpt(gptId, feedbackText, { waitReply = true } = {}) {
   const text = String(feedbackText || "").trim();
   if (!text) return { ok: false, reason: "empty feedback" };
 
-  const body = withEvalSuffix(
+  const body =
     `[Training feedback from annotation site]\n\n${text}\n\n` +
-      `(Use this feedback to improve the next Winner/Confidence judgments.)`
-  );
+    `(Acknowledge briefly. Do NOT output Winner/Confidence here — wait for the next image pair.)`;
 
   assertRunning();
   setPhase("paste", "Pasting training feedback into ChatGPT…");
@@ -3083,6 +3171,7 @@ async function pasteFeedbackToChatgpt(gptId, feedbackText, { waitReply = false }
   if (!sent?.ok) return { ok: false, reason: sent?.reason || "feedback send failed" };
 
   if (waitReply) {
+    // Absorb the feedback ack so the next task send does not treat it as the answer.
     await sendToTab(
       gptId,
       "CHATGPT_WAIT_REPLY",
@@ -3095,6 +3184,11 @@ async function pasteFeedbackToChatgpt(gptId, feedbackText, { waitReply = false }
       },
       { retries: 1, timeoutMs: 260000, injectTimeoutMs: 15000 }
     ).catch(() => null);
+    await ensureChatgptIdleForPaste(gptId, {
+      timeoutMs: 60000,
+      label: "after feedback reply",
+      hardFail: false,
+    });
   } else {
     await ensureChatgptIdleForPaste(gptId, {
       timeoutMs: 180000,
@@ -3159,7 +3253,7 @@ async function handleAfterSubmit({
 
   if (trainingLike && (feedback?.kind === "correct" || feedback?.hasNextTask)) {
     if (feedback.text) {
-      const pasted = await pasteFeedbackToChatgpt(gptId, feedback.text, { waitReply: false });
+      const pasted = await pasteFeedbackToChatgpt(gptId, feedback.text);
       if (!pasted.ok) log(`Feedback paste skipped: ${pasted.reason}`, "warn");
     }
     assertRunning();
@@ -3201,7 +3295,10 @@ async function handleAfterSubmit({
       "warn"
     );
     if (feedback.text) {
-      const pasted = await pasteFeedbackToChatgpt(gptId, feedback.text, { waitReply: false });
+      // Don't wait for ChatGPT's ack here — annotation retry must stay ahead of expire.
+      const pasted = await pasteFeedbackToChatgpt(gptId, feedback.text, {
+        waitReply: false,
+      });
       if (!pasted.ok) log(`Feedback paste skipped: ${pasted.reason}`, "warn");
     }
 

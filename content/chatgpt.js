@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.61";
+  const BUILD = "0.2.62";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -1075,6 +1075,8 @@
       .trim();
     if (!t) return true;
     if (/Winner\s*:/i.test(t) && /Confidence\s*:/i.test(t)) return false;
+    // Platform-feedback echoes are finished junk, not "still thinking".
+    if (isFeedbackEcho(t)) return false;
     // Locale prefix only / short status.
     if (/^(O\s+)?ChatGPT\s*(disse|said)\s*:?\s*/i.test(t) && t.length < 220) {
       const body = t.replace(/^(O\s+)?ChatGPT\s*(disse|said)\s*:?\s*/i, "").trim();
@@ -1099,6 +1101,22 @@
       return true;
     }
     return false;
+  }
+
+  /**
+   * ChatGPT sometimes restates pasted training-site feedback instead of
+   * answering the latest image pair. That is a finished, unusable reply.
+   */
+  function isFeedbackEcho(text) {
+    const t = String(text || "");
+    if (/Winner\s*:/i.test(t) && /Confidence\s*:/i.test(t)) return false;
+    return (
+      /Feedback recorded/i.test(t) ||
+      /Platform verdict/i.test(t) ||
+      /Platform-confirmed winner/i.test(t) ||
+      /\[Training feedback from annotation site\]/i.test(t) ||
+      (/Training feedback/i.test(t) && /Incorrect|Correct/i.test(t))
+    );
   }
 
   const ASSISTANT_SELECTORS = [
@@ -1164,6 +1182,8 @@
   // Incomplete (no Winner/Confidence) must NOT be accepted as success — keep
   // waiting. Only after this long with no busy + no answer do we fail soft.
   const UNEXPECTED_STABLE_MS = 90 * 1000;
+  // Training-feedback echoes are finished junk — fail fast so SW can nudge.
+  const FEEDBACK_ECHO_STABLE_MS = 12 * 1000;
   // Early answer: hold the same Winner+Confidence this long before accepting,
   // so a token still streaming ("Confidence: Extra" -> "Extra High") settles.
   const EARLY_ANSWER_HOLD_MS = 1200;
@@ -1270,9 +1290,11 @@
         // Status bubbles ("I'll compare the ZIP…") are not finished answers.
         if (isInterimAck(text) || !looksComplete(text)) {
           if (isInterimAck(text)) sawThinking = true;
+          const echo = isFeedbackEcho(text);
+          const stableLimit = echo ? FEEDBACK_ECHO_STABLE_MS : UNEXPECTED_STABLE_MS;
           // Keep waiting for Winner/Confidence; do not accept incomplete text.
           if (text === stableText) {
-            if (now - stableSince >= UNEXPECTED_STABLE_MS) {
+            if (now - stableSince >= stableLimit) {
               const again = isChatgptBusy();
               if (again.busy || isInterimAck(text)) {
                 idleDeadline = Math.min(hardDeadline, Date.now() + timeoutMs);
@@ -1282,7 +1304,9 @@
               }
               return {
                 ok: false,
-                reason: `ChatGPT reply incomplete (${text.length} chars, no Winner/Confidence)`,
+                reason: echo
+                  ? `ChatGPT echoed training feedback (${text.length} chars, no Winner/Confidence)`
+                  : `ChatGPT reply incomplete (${text.length} chars, no Winner/Confidence)`,
                 text,
                 messageCount: count,
                 waitedMs: Date.now() - start,
@@ -1290,7 +1314,9 @@
                 sawThinking,
                 lastBusyReason,
                 complete: false,
-                interim: isInterimAck(text),
+                interim: false,
+                finishedUnusable: true,
+                feedbackEcho: echo,
               };
             }
           } else {
