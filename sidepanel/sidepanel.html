@@ -7,54 +7,11 @@
     <link rel="stylesheet" href="sidepanel.css" />
   </head>
   <body>
-    <header class="header-row">
-      <div class="title-block">
+    <header class="top">
+      <div class="brand-block">
         <div class="brand">Mindrift</div>
-        <div class="subtitle">Annotation Assistant</div>
+        <div id="liveLine" class="live-line">Idle</div>
       </div>
-      <section class="modes">
-        <label class="mode">
-          <input type="radio" name="mode" value="step" />
-          <span>Step</span>
-        </label>
-        <label class="mode">
-          <input type="radio" name="mode" value="half-auto" />
-          <span>Half-auto</span>
-        </label>
-        <label class="mode">
-          <input type="radio" name="mode" value="auto" />
-          <span>Auto</span>
-        </label>
-      </section>
-    </header>
-
-    <section class="task-types" aria-label="Task type">
-      <label class="mode task-type">
-        <input type="radio" name="taskType" value="metareranker" />
-        <span>Prompt A/B</span>
-      </label>
-      <label class="mode task-type">
-        <input type="radio" name="taskType" value="sbs_editing" />
-        <span>SBS response</span>
-      </label>
-    </section>
-
-    <section class="task-types" aria-label="Image input">
-      <label class="mode image-input">
-        <input type="radio" name="imageInput" value="zip" />
-        <span>ZIP</span>
-      </label>
-      <label class="mode image-input">
-        <input type="radio" name="imageInput" value="files" />
-        <span>Files</span>
-      </label>
-      <label class="mode image-input">
-        <input type="radio" name="imageInput" value="links" />
-        <span>Links</span>
-      </label>
-    </section>
-
-    <section class="status-card">
       <button
         id="btnProbe"
         class="probe-icon"
@@ -69,38 +26,88 @@
           />
         </svg>
       </button>
-      <div class="row">
-        <span class="label">Task type</span>
-        <span id="taskTypeState">—</span>
+    </header>
+
+    <section class="controls" aria-label="Run settings">
+      <div class="control-group" role="radiogroup" aria-label="Mode">
+        <span class="control-label">Mode</span>
+        <div class="seg">
+          <label class="seg-item">
+            <input type="radio" name="mode" value="step" />
+            <span>Step</span>
+          </label>
+          <label class="seg-item">
+            <input type="radio" name="mode" value="half-auto" />
+            <span>Half</span>
+          </label>
+          <label class="seg-item">
+            <input type="radio" name="mode" value="auto" />
+            <span>Auto</span>
+          </label>
+        </div>
       </div>
-      <div class="row">
-        <span class="label">Images</span>
-        <span id="imageInputState">—</span>
+
+      <div class="control-group" role="radiogroup" aria-label="Task type">
+        <span class="control-label">Task</span>
+        <div class="seg">
+          <label class="seg-item">
+            <input type="radio" name="taskType" value="metareranker" />
+            <span>A/B</span>
+          </label>
+          <label class="seg-item">
+            <input type="radio" name="taskType" value="sbs_editing" />
+            <span>SBS</span>
+          </label>
+        </div>
       </div>
-      <div class="row">
-        <span class="label">Page</span>
-        <span id="pageState">—</span>
+
+      <div class="control-group" role="radiogroup" aria-label="Image input">
+        <span class="control-label">Images</span>
+        <div class="seg">
+          <label class="seg-item">
+            <input type="radio" name="imageInput" value="zip" />
+            <span>ZIP</span>
+          </label>
+          <label class="seg-item">
+            <input type="radio" name="imageInput" value="files" />
+            <span>Files</span>
+          </label>
+          <label class="seg-item">
+            <input type="radio" name="imageInput" value="links" />
+            <span>Links</span>
+          </label>
+        </div>
       </div>
-      <div class="row">
-        <span class="label">Expired</span>
-        <span id="expiredState">—</span>
+    </section>
+
+    <section class="mission" aria-label="Current task">
+      <div class="mission-top">
+        <div class="timer-block">
+          <span class="eyebrow">Timer</span>
+          <div id="timerState" class="timer-value">—</div>
+        </div>
+        <div class="progress-block">
+          <span class="eyebrow">Completed</span>
+          <div id="tasks" class="progress-value">0 / 20</div>
+        </div>
       </div>
-      <div class="row">
-        <span class="label">Timer</span>
-        <span id="timerState">—</span>
+
+      <div class="chips" aria-label="Page status">
+        <span id="pageState" class="chip">—</span>
+        <span id="expiredState" class="chip">—</span>
       </div>
-      <div class="row">
-        <span class="label">Detected task</span>
-        <span id="detectedTask">—</span>
+
+      <div class="mission-meta">
+        <div class="meta-row">
+          <span class="meta-label">Detected</span>
+          <span id="detectedTask" class="meta-value">—</span>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">Phase</span>
+          <span id="phase" class="meta-value">idle</span>
+        </div>
       </div>
-      <div class="row">
-        <span class="label">Phase</span>
-        <span id="phase">idle</span>
-      </div>
-      <div class="row">
-        <span class="label">Completed</span>
-        <span id="tasks">0 / 20</span>
-      </div>
+
       <p id="status" class="status-text">Idle</p>
       <pre id="parse" class="parse hidden"></pre>
     </section>
@@ -121,7 +128,9 @@
     <section class="log-wrap">
       <div class="log-header">
         <div class="log-title">Log</div>
-        <button id="btnCopyLog" class="copy-log" type="button" title="Copy full log">Copy</button>
+        <button id="btnCopyLog" class="copy-log" type="button" title="Copy full log">
+          Copy
+        </button>
       </div>
       <div id="log" class="log"></div>
     </section>

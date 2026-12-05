@@ -11,6 +11,7 @@ import {
 const $ = (id) => document.getElementById(id);
 
 const els = {
+  liveLine: $("liveLine"),
   phase: $("phase"),
   tasks: $("tasks"),
   status: $("status"),
@@ -24,8 +25,6 @@ const els = {
   btnRetry: $("btnRetry"),
   btnProbe: $("btnProbe"),
   btnCopyLog: $("btnCopyLog"),
-  taskTypeState: $("taskTypeState"),
-  imageInputState: $("imageInputState"),
   pageState: $("pageState"),
   expiredState: $("expiredState"),
   timerState: $("timerState"),
@@ -71,7 +70,6 @@ async function copyFullLog() {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
-    // Fallback when clipboard permission is blocked in the side panel
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("readonly", "");
@@ -90,26 +88,33 @@ async function copyFullLog() {
   }, 1200);
 }
 
+function setChip(el, text, tone) {
+  el.textContent = text;
+  el.className = `chip${tone ? ` ${tone}` : ""}`;
+}
+
 function renderPageStatus(pageStatus) {
   if (!pageStatus) {
-    els.pageState.textContent = "—";
-    els.expiredState.textContent = "—";
+    setChip(els.pageState, "Page —");
+    setChip(els.expiredState, "Expire —");
     els.timerState.textContent = "—";
     els.detectedTask.textContent = "—";
     return;
   }
 
   if (!pageStatus.ok || pageStatus.reason) {
-    els.pageState.textContent = pageStatus.reason || "not found";
-    els.pageState.className = "badge-bad";
-    els.expiredState.textContent = "—";
+    setChip(els.pageState, pageStatus.reason || "not found", "badge-bad");
+    setChip(els.expiredState, "Expire —");
     els.timerState.textContent = "—";
     els.detectedTask.textContent = "—";
     return;
   }
 
-  els.pageState.textContent = pageStatus.isAnnotationPage ? "annotation ready" : "not annotation";
-  els.pageState.className = pageStatus.isAnnotationPage ? "badge-ok" : "badge-bad";
+  setChip(
+    els.pageState,
+    pageStatus.isAnnotationPage ? "Page ready" : "Not annotation",
+    pageStatus.isAnnotationPage ? "badge-ok" : "badge-bad"
+  );
 
   const live =
     /expires in/i.test(pageStatus.timerText || "") ||
@@ -117,8 +122,11 @@ function renderPageStatus(pageStatus) {
       Boolean(pageStatus.imagesPresent) &&
       !pageStatus.modalVisible);
   const expired = !live && Boolean(pageStatus.modalVisible);
-  els.expiredState.textContent = expired ? "YES — will click OK on Start" : "no";
-  els.expiredState.className = expired ? "badge-warn" : "badge-ok";
+  setChip(
+    els.expiredState,
+    expired ? "Expired — OK on Start" : "Live",
+    expired ? "badge-warn" : "badge-ok"
+  );
 
   els.timerState.textContent = pageStatus.timerText || "—";
 
@@ -181,19 +189,31 @@ function render(state) {
     input.disabled = Boolean(state.running);
   });
 
-  els.phase.textContent = state.phase || "idle";
+  const phase = state.phase || "idle";
+  const status = state.status || "";
+  els.phase.textContent = phase;
   els.tasks.textContent = `${state.taskIndex || 0} / ${state.maxTasks || 20}`;
-  els.status.textContent = state.status || "";
-  els.taskTypeState.textContent =
+  els.status.textContent = status;
+
+  const taskLabel =
     state.taskTypeLabel ||
     TASK_TYPE_LABELS[state.taskType] ||
     state.taskType ||
-    "—";
-  els.imageInputState.textContent =
+    "";
+  const imageLabel =
     state.imageInputLabel ||
     IMAGE_INPUT_LABELS[state.imageInput] ||
     state.imageInput ||
-    "—";
+    "";
+  const liveBits = [
+    state.running ? phase : "Idle",
+    status && status !== phase ? status : null,
+    !state.running && taskLabel ? taskLabel : null,
+    !state.running && imageLabel ? imageLabel : null,
+  ].filter(Boolean);
+  els.liveLine.textContent = liveBits.join(" · ");
+  els.liveLine.classList.toggle("running", Boolean(state.running));
+  els.liveLine.title = liveBits.join(" · ");
 
   renderPageStatus(state.pageStatus);
 
