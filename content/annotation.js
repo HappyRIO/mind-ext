@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.62";
+  const BUILD = "0.2.63";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -425,8 +425,11 @@
     const refs = collectReferenceImages();
     const refOk = refs.length === 0 ? true : refs.every((img) => imgReady(img));
     const imagesOk = imgReady(a) && imgReady(b) && refOk;
+    const stageModal = findStageUpdateModal();
+    // Next sample often loads under a Stage Update modal — not ready until OK.
+    const blockedByStageModal = Boolean(stageModal);
     return {
-      ready: Boolean(prompt) && imagesOk,
+      ready: Boolean(prompt) && imagesOk && !blockedByStageModal,
       promptReady: Boolean(prompt),
       imagesOk,
       img1: imgReady(a),
@@ -435,6 +438,8 @@
       refsOk: refOk,
       taskKind: kind,
       timerText: textOf(document.querySelector(SELECTORS.timer)),
+      stageModal: blockedByStageModal,
+      stageModalId: stageModal?.id || null,
     };
   }
 
@@ -482,6 +487,17 @@
   function extractTask() {
     if (!isAnnotationPage()) {
       return { ok: false, reason: "not an annotation page" };
+    }
+
+    const stageModal = findStageUpdateModal();
+    if (stageModal) {
+      return {
+        ok: false,
+        reason: "stage update modal is open — dismiss before extract",
+        stageModal: true,
+        stageModalId: stageModal.id || null,
+        stageModalText: stageModal.fullText || stageModal.text || null,
+      };
     }
 
     const kind = detectTaskKind();
@@ -856,40 +872,100 @@
   }
 
   /**
-   * Training/exam often shows a "stage update" Bootstrap modal between stages.
-   * It blocks the form until dismissed (OK / Continue / Next).
+   * Full pasteable copy from a stage/info modal (title + body, not truncated).
+   */
+  function stageModalContent(modal) {
+    if (!modal) return { title: "", body: "", text: "", preview: "" };
+    const title = textOf(modal.querySelector(".modal-title")).replace(/\s+/g, " ").trim();
+    const bodyEl = modal.querySelector(".modal-body");
+    const body = (bodyEl ? textOf(bodyEl) : modalText(modal))
+      .replace(/\s+/g, " ")
+      .trim();
+    const text = [title, body].filter(Boolean).join("\n\n").slice(0, 4000);
+    return {
+      title,
+      body,
+      text,
+      preview: text.slice(0, 240),
+    };
+  }
+
+  function looksLikeStageUpdateText(t) {
+    const s = String(t || "");
+    return (
+      /stage\s+update/i.test(s) ||
+      /stage\s+\d+/i.test(s) ||
+      /training\s+stage/i.test(s) ||
+      /exam\s+stage/i.test(s) ||
+      /next\s+stage/i.test(s) ||
+      /stage\s+(complete|completed|finished|cleared)/i.test(s) ||
+      /completed\s+stage/i.test(s) ||
+      /moving\s+on/i.test(s) ||
+      /new\s+stage/i.test(s) ||
+      /important\s+stage/i.test(s) ||
+      /you\s+have\s+completed\s+this\s+stage/i.test(s)
+    );
+  }
+
+  /**
+   * Training/exam often shows a "stage update" Bootstrap modal between stages
+   * (#engineMsgModal). The next sample is often already loaded underneath, so
+   * the run must detect this even when the fingerprint already advanced.
    */
   function findStageUpdateModal() {
+    // Site-specific engine message modal (see docs/stage-update-*.mhtml).
+    const engine = document.querySelector("#engineMsgModal");
+    if (engine && isModalVisiblyOpen(engine)) {
+      const content = stageModalContent(engine);
+      return {
+        modal: engine,
+        kind: "stage",
+        id: "engineMsgModal",
+        text: content.preview,
+        fullText: content.text,
+        title: content.title,
+      };
+    }
+
     const modals = [...document.querySelectorAll(".modal")].filter((m) => {
       if (m.id === "expirationModal" || m.matches?.(SELECTORS.expirationModal)) return false;
       return isModalVisiblyOpen(m);
     });
     for (const modal of modals) {
-      const t = modalText(modal);
+      const content = stageModalContent(modal);
+      const t = content.text || modalText(modal);
       if (!t) continue;
-      const looksStage =
-        /stage\s+\d+/i.test(t) ||
-        /training\s+stage/i.test(t) ||
-        /exam\s+stage/i.test(t) ||
-        /next\s+stage/i.test(t) ||
-        /stage\s+(update|complete|completed|finished|cleared)/i.test(t) ||
-        /completed\s+stage/i.test(t) ||
-        /moving\s+on/i.test(t) ||
-        /new\s+stage/i.test(t) ||
-        /you\s+have\s+completed\s+this\s+stage/i.test(t);
-      if (looksStage) return { modal, text: t.slice(0, 240), kind: "stage" };
+      if (looksLikeStageUpdateText(t) || looksLikeStageUpdateText(content.title)) {
+        return {
+          modal,
+          kind: "stage",
+          id: modal.id || null,
+          text: content.preview,
+          fullText: content.text,
+          title: content.title,
+        };
+      }
     }
     // Any other blocking non-expire modal with a primary action (info/update).
     for (const modal of modals) {
-      const t = modalText(modal);
+      const content = stageModalContent(modal);
+      const t = content.text || modalText(modal);
       const hasAction = [...modal.querySelectorAll("button, a.btn")].some((b) =>
         /^(ok|okay|continue|next|got it|close|dismiss|proceed)$/i.test(
           textOf(b).replace(/[!.]+$/g, "").trim()
         ) ||
         /ok|continue|next|got it|proceed/i.test(textOf(b))
       );
-      if (hasAction && t.length > 8 && t.length < 1200) {
-        return { modal, text: t.slice(0, 240), kind: "info" };
+      // Stage-update bodies can be long; allow up to 4k.
+      if (hasAction && t.length > 8 && t.length < 4000) {
+        return {
+          modal,
+          kind: "info",
+          id: modal.id || null,
+          text: content.preview,
+          fullText: content.text,
+          title: content.title,
+        };
       }
     }
     return null;
@@ -900,18 +976,21 @@
     if (!found?.modal) {
       return { ok: false, dismissed: false, reason: "no stage/info modal" };
     }
-    const { modal, text, kind } = found;
-    const buttons = [...modal.querySelectorAll("button, a.btn")];
+    const { modal, text, fullText, kind, id, title } = found;
+    const buttons = [...modal.querySelectorAll("button, a.btn")].filter((el) => {
+      // Prefer footer OK over header btn-close.
+      return !el.classList.contains("btn-close");
+    });
     const rank = (el) => {
       const label = textOf(el).replace(/\s+/g, " ").trim();
-      const id = (el.id || "").toLowerCase();
+      const bid = (el.id || "").toLowerCase();
       const cls = String(el.className || "").toLowerCase();
       let score = 0;
       if (/^(ok|okay)$/i.test(label)) score += 100;
       if (/continue|proceed|got it|next stage|next/i.test(label)) score += 90;
       if (/primary|success/i.test(cls)) score += 40;
-      if (/ok|continue|next/i.test(id)) score += 30;
-      if (/close|dismiss|cancel|btn-close/i.test(`${label} ${cls} ${id}`)) score += 10;
+      if (/ok|continue|next/i.test(bid)) score += 30;
+      if (/close|dismiss|cancel/i.test(`${label} ${cls} ${bid}`)) score += 10;
       if (el.disabled) score -= 100;
       return score;
     };
@@ -923,7 +1002,10 @@
         dismissed: false,
         reason: "stage modal has no dismiss button",
         text,
+        fullText,
         kind,
+        id,
+        title,
       };
     }
     try {
@@ -936,14 +1018,26 @@
       try {
         btn.click();
       } catch (err) {
-        return { ok: false, dismissed: false, reason: String(err?.message || err), text, kind };
+        return {
+          ok: false,
+          dismissed: false,
+          reason: String(err?.message || err),
+          text,
+          fullText,
+          kind,
+          id,
+          title,
+        };
       }
     }
     return {
       ok: true,
       dismissed: true,
       kind,
+      id,
+      title,
       text,
+      fullText,
       button: textOf(btn).slice(0, 40),
     };
   }
@@ -1459,7 +1553,10 @@
       promptPreview: annotation ? textOf(getPromptElement()).slice(0, 160) : "",
       stageModal: Boolean(stageModal),
       stageModalKind: stageModal?.kind || null,
-      stageModalText: stageModal?.text || null,
+      stageModalId: stageModal?.id || null,
+      stageModalTitle: stageModal?.title || null,
+      // Full body for ChatGPT paste (preview alone was truncating stage guidance).
+      stageModalText: stageModal?.fullText || stageModal?.text || null,
     };
   }
 

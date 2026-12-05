@@ -588,48 +588,62 @@ async function handleStageModalIfPresent(annId, gptId = state.chatgptTabId) {
     if (!page?.stageModal) return { dismissed: false, pasted: false };
 
     const modalText = String(page.stageModalText || "").trim();
+    const modalTitle = String(page.stageModalTitle || "").trim();
+    const modalId = page.stageModalId || page.stageModalKind || "stage";
+    log(
+      `Stage modal detected (${modalId}` +
+        (modalTitle ? `: ${modalTitle}` : "") +
+        `, ${modalText.length} chars) — paste to ChatGPT then OK`
+    );
     let pasted = false;
     if (modalText && gptId) {
       assertRunning();
       setPhase("paste", "Pasting stage-update modal into ChatGPT…");
       await showTabForPhase("paste");
-      const body = withEvalSuffix(
+      // Do not append EVALUATION ONLY — this is stage guidance, not an image pair.
+      const body =
         `[Training stage update from annotation site]\n\n${modalText}\n\n` +
-          `(Acknowledge this stage change. Use it as context for the next tasks; ` +
-          `do not invent Winner/Confidence until the next image pair is provided.)`
-      );
+        `(Acknowledge this stage change briefly. Use it as context for the next tasks; ` +
+        `do not invent Winner/Confidence until the next image pair is provided.)`;
       try {
         await ensureChatgptReady(gptId);
-        await ensureChatgptIdleForPaste(gptId, {
+        const idle = await ensureChatgptIdleForPaste(gptId, {
           timeoutMs: 180000,
           label: "stage-modal paste",
-          hardFail: true,
+          // Prefer dismiss even if ChatGPT is stuck — never leave the modal up.
+          hardFail: false,
         });
-
-        const paste = await sendToTab(
-          gptId,
-          "CHATGPT_PASTE_ONLY",
-          { prompt: body, images: [], pasteGapMs: 400 },
-          { retries: 2, timeoutMs: 60000, injectTimeoutMs: 15000 }
-        );
-        if (paste?.ok) {
-          const sent = await sendToTab(gptId, "CHATGPT_SEND", undefined, {
-            timeoutMs: 30000,
-            injectTimeoutMs: 15000,
-          });
-          if (sent?.ok) {
-            pasted = true;
-            log(`Stage modal pasted to ChatGPT (${modalText.length} chars)`);
-            await ensureChatgptIdleForPaste(gptId, {
-              timeoutMs: 180000,
-              label: "after stage-modal send",
-              hardFail: false,
-            });
-          } else {
-            log(`Stage modal send failed: ${sent?.reason || "send failed"}`, "warn");
-          }
+        if (!idle?.ok) {
+          log(
+            `Stage modal ChatGPT paste deferred (${idle?.reason || "busy"}) — dismissing modal anyway`,
+            "warn"
+          );
         } else {
-          log(`Stage modal paste failed: ${paste?.reason || "paste failed"}`, "warn");
+          const paste = await sendToTab(
+            gptId,
+            "CHATGPT_PASTE_ONLY",
+            { prompt: body, images: [], pasteGapMs: 400 },
+            { retries: 2, timeoutMs: 60000, injectTimeoutMs: 15000 }
+          );
+          if (paste?.ok) {
+            const sent = await sendToTab(gptId, "CHATGPT_SEND", undefined, {
+              timeoutMs: 30000,
+              injectTimeoutMs: 15000,
+            });
+            if (sent?.ok) {
+              pasted = true;
+              log(`Stage modal pasted to ChatGPT (${modalText.length} chars)`);
+              await ensureChatgptIdleForPaste(gptId, {
+                timeoutMs: 180000,
+                label: "after stage-modal send",
+                hardFail: false,
+              });
+            } else {
+              log(`Stage modal send failed: ${sent?.reason || "send failed"}`, "warn");
+            }
+          } else {
+            log(`Stage modal paste failed: ${paste?.reason || "paste failed"}`, "warn");
+          }
         }
       } catch (err) {
         log(`Stage modal ChatGPT paste error: ${err?.message || err}`, "warn");
@@ -736,11 +750,14 @@ async function waitForNextAnnotationTask(
       // Live countdown, or ready task UI without a visible expire modal.
       // Sticky "Time is up!" text alone must not block when the page already
       // shows prompt + images (common false-stuck prepare_reload case).
-      const detected = requireChange
-        ? fpChanged && contentLive && !timer?.modalVisible
-        : liveTimer ||
-          (contentLive && !timer?.modalVisible) ||
-          (fpChanged && contentLive);
+      // Never advance while Stage Update / engineMsgModal is still open.
+      const detected =
+        !page?.stageModal &&
+        (requireChange
+          ? fpChanged && contentLive && !timer?.modalVisible
+          : liveTimer ||
+            (contentLive && !timer?.modalVisible) ||
+            (fpChanged && contentLive));
       if (detected) {
         log(
           `New/live task detected (timer="${timer?.text || page?.timerText || ""}" content=${contentLive} modal=${Boolean(timer?.modalVisible)})`
@@ -2460,11 +2477,32 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
   }
 
   // Training/exam stage-update modal blocks extract/select until dismissed.
+  // Loop: next sample is often already under #engineMsgModal; one pass can miss it.
   {
-    const stage = await dismissStageModalIfPresent(annId);
-    if (stage?.dismissed) {
-      // Modal may swap the underlying sample — restart cleanly on the new stage.
-      return runOneTask();
+    for (let i = 0; i < 3; i++) {
+      const stage = await handleStageModalIfPresent(annId, gptId);
+      if (stage?.dismissed || stage?.pasted) {
+        // Modal may swap the underlying sample — restart cleanly on the new stage.
+        return runOneTask();
+      }
+      const still = await sendToTab(annId, "ANNOTATION_PAGE_STATUS", undefined, {
+        retries: 1,
+        timeoutMs: 4000,
+        injectTimeoutMs: 4000,
+      }).catch(() => null);
+      if (!still?.stageModal) break;
+      log("Stage modal still open after handle — retrying…", "warn");
+      await sleep(800);
+    }
+    const blocked = await sendToTab(annId, "ANNOTATION_PAGE_STATUS", undefined, {
+      retries: 1,
+      timeoutMs: 4000,
+      injectTimeoutMs: 4000,
+    }).catch(() => null);
+    if (blocked?.stageModal) {
+      throw new Error(
+        `Stage update modal still open (${blocked.stageModalId || "modal"}) — could not paste/dismiss`
+      );
     }
   }
 
@@ -3032,16 +3070,39 @@ async function waitForTrainingNextSettled(annId, fpAtFeedback, timeoutMs = 12000
   while (Date.now() - start < timeoutMs) {
     assertRunning();
     try {
-      await dismissStageModalIfPresent(annId);
+      const page = await sendToTab(annId, "ANNOTATION_PAGE_STATUS", undefined, {
+        retries: 1,
+        timeoutMs: 4000,
+        injectTimeoutMs: 4000,
+      });
+      // Stage Update often appears with the next sample already under it.
+      // Never treat fingerprint change as settled while the modal is up.
+      if (page?.stageModal) {
+        await handleStageModalIfPresent(annId, state.chatgptTabId);
+        await sleep(1000);
+        continue;
+      }
+
       const fb = await sendToTab(annId, "ANNOTATION_FEEDBACK", undefined, {
         retries: 1,
         timeoutMs: 4000,
         injectTimeoutMs: 4000,
       });
-      const fp = fb?.fingerprint;
+      const fp = fb?.fingerprint || page?.fingerprint;
       const cleared = fb?.kind === "none" && !fb?.hasNextTask;
       const changed = Boolean(fpAtFeedback && fp && fp !== fpAtFeedback);
       if (cleared || changed) {
+        // Re-check: modal can appear in the same tick as the fingerprint swap.
+        const again = await sendToTab(annId, "ANNOTATION_PAGE_STATUS", undefined, {
+          retries: 1,
+          timeoutMs: 4000,
+          injectTimeoutMs: 4000,
+        }).catch(() => null);
+        if (again?.stageModal) {
+          await handleStageModalIfPresent(annId, state.chatgptTabId);
+          await sleep(1000);
+          continue;
+        }
         // Brief settle so images/prompt finish swapping
         await sleep(800);
         return {
