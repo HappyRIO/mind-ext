@@ -9,6 +9,10 @@ import {
   IMAGE_INPUT_LABELS,
   LITTERBOX_UPLOAD_URL,
   LITTERBOX_EXPIRATION,
+  CATBOX_UPLOAD_URL,
+  IMGBB_UPLOAD_URL,
+  IMGBB_API_KEY,
+  IMGBB_EXPIRATION_SEC,
   MAX_TASKS_PER_HIT,
   IMAGE_LOAD_MIN_MS,
   IMAGE_LOAD_MAX_MS,
@@ -801,11 +805,117 @@ function base64ToBlob(base64, mime = "image/png") {
   return new Blob([bytes], { type: mime || "image/png" });
 }
 
+/** Keep host error logs readable (Litterbox often returns HTML 500 pages). */
+function shortHostError(text, fallback = "upload failed") {
+  const raw = String(text || "").replace(/\s+/g, " ").trim();
+  if (!raw) return fallback;
+  if (/<!doctype html|<html|internal server error/i.test(raw)) {
+    const code = raw.match(/\b([45]\d\d)\b/)?.[1];
+    return code ? `HTTP ${code} from host` : "host returned an HTML error page";
+  }
+  return raw.slice(0, 160);
+}
+
+async function ensureRehostUploadRules() {
+  // Extension fetch sends Origin: chrome-extension://… which Litterbox/Catbox
+  // often reject. Strip it so uploads look like anonymous multipart posts.
+  const hosts = [
+    { id: 9101, filter: "||litterbox.catbox.moe^" },
+    { id: 9102, filter: "||catbox.moe^" },
+    { id: 9103, filter: "||api.imgbb.com^" },
+  ];
+  const rules = hosts.map(({ id, filter }) => ({
+    id,
+    priority: 2,
+    action: {
+      type: "modifyHeaders",
+      requestHeaders: [
+        { header: "Origin", operation: "remove" },
+        { header: "Referer", operation: "remove" },
+      ],
+    },
+    condition: {
+      urlFilter: filter,
+      resourceTypes: ["xmlhttprequest", "other"],
+    },
+  }));
+  try {
+    await chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds: hosts.map((h) => h.id),
+      addRules: rules,
+    });
+  } catch (err) {
+    log(`Rehost header rules failed: ${err?.message || err}`, "warn");
+  }
+}
+
+async function postMultipartUpload(url, form) {
+  const res = await fetch(url, { method: "POST", body: form });
+  const text = (await res.text()).trim();
+  return { res, text };
+}
+
+async function uploadViaLitterbox(file, safeName) {
+  const form = new FormData();
+  form.append("reqtype", "fileupload");
+  form.append("time", LITTERBOX_EXPIRATION);
+  form.append("fileToUpload", file, safeName);
+  const { res, text } = await postMultipartUpload(LITTERBOX_UPLOAD_URL, form);
+  if (!res.ok) throw new Error(shortHostError(text, `HTTP ${res.status}`));
+  if (!/^https?:\/\//i.test(text)) {
+    throw new Error(shortHostError(text, "Litterbox missing public URL"));
+  }
+  return { url: text, host: "litterbox" };
+}
+
+async function uploadViaCatbox(file, safeName) {
+  const form = new FormData();
+  form.append("reqtype", "fileupload");
+  form.append("fileToUpload", file, safeName);
+  const { res, text } = await postMultipartUpload(CATBOX_UPLOAD_URL, form);
+  if (!res.ok) throw new Error(shortHostError(text, `HTTP ${res.status}`));
+  if (!/^https?:\/\//i.test(text)) {
+    throw new Error(shortHostError(text, "Catbox missing public URL"));
+  }
+  return { url: text, host: "catbox" };
+}
+
+async function uploadViaImgbb(base64, safeName) {
+  const key = String(IMGBB_API_KEY || "").trim();
+  if (!key) throw new Error("ImgBB API key missing");
+  let b64 = String(base64 || "");
+  if (b64.includes(",")) b64 = b64.split(",").pop();
+  const qs = new URLSearchParams({
+    key,
+    expiration: String(IMGBB_EXPIRATION_SEC),
+  });
+  const body = new URLSearchParams();
+  body.set("image", b64);
+  body.set("name", safeName);
+  const res = await fetch(`${IMGBB_UPLOAD_URL}?${qs.toString()}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: body.toString(),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok || !json?.success) {
+    throw new Error(
+      shortHostError(
+        json?.error?.message || json?.status_txt || `HTTP ${res.status}`,
+        "ImgBB upload failed"
+      )
+    );
+  }
+  const url =
+    json?.data?.image?.url || json?.data?.url || json?.data?.display_url || "";
+  if (!/^https?:\/\//i.test(url)) throw new Error("ImgBB missing public URL");
+  return { url, host: "imgbb" };
+}
+
 /**
- * Upload one captured image to Litterbox; returns a public https URL ChatGPT can fetch.
- * No API key. Expiry via time=1h|12h|24h|72h.
+ * Try Litterbox → Catbox → ImgBB until one returns a public https URL.
  */
-async function uploadImageToLitterbox({ base64, mime, filename }) {
+async function uploadImageForLinks({ base64, mime, filename }) {
   let b64 = String(base64 || "");
   if (b64.includes(",")) b64 = b64.split(",").pop();
   if (!b64) throw new Error(`empty image data for ${filename || "image"}`);
@@ -813,42 +923,36 @@ async function uploadImageToLitterbox({ base64, mime, filename }) {
   const safeName = String(filename || "image.png").replace(/[^\w.-]+/g, "_");
   const blob = base64ToBlob(b64, mime || "image/png");
   const file = new File([blob], safeName, { type: mime || "image/png" });
+  const errors = [];
 
-  let lastErr;
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  const attempts = [
+    ["litterbox", () => uploadViaLitterbox(file, safeName)],
+    ["catbox", () => uploadViaCatbox(file, safeName)],
+    ["imgbb", () => uploadViaImgbb(b64, safeName)],
+  ];
+
+  for (const [host, run] of attempts) {
     assertRunning();
     try {
-      const form = new FormData();
-      form.append("reqtype", "fileupload");
-      form.append("time", LITTERBOX_EXPIRATION);
-      form.append("fileToUpload", file, safeName);
-
-      const res = await fetch(LITTERBOX_UPLOAD_URL, {
-        method: "POST",
-        body: form,
-      });
-      const text = (await res.text()).trim();
-      if (!res.ok) {
-        throw new Error(text || `HTTP ${res.status}`);
-      }
-      if (!/^https?:\/\//i.test(text)) {
-        throw new Error(text.slice(0, 160) || "Litterbox response missing public URL");
-      }
-      return { url: text, host: "litterbox" };
+      return await run();
     } catch (err) {
-      lastErr = err;
-      await sleep(400 * attempt);
+      const msg = shortHostError(err?.message || err, `${host} failed`);
+      errors.push(`${host}: ${msg}`);
+      log(`Rehost via ${host} failed (${safeName}): ${msg}`, "warn");
+      await sleep(300);
     }
   }
+
   throw new Error(
-    `Litterbox upload failed for ${filename || "image"}: ${lastErr?.message || lastErr}`
+    `All rehost uploads failed for ${safeName} — ${errors.join(" | ")}`
   );
 }
 
 /**
- * Capture page images, rehost each on Litterbox, return labeled public URLs.
+ * Capture page images, rehost each publicly, return labeled URLs.
  */
 async function buildRehostedLinkPayload(extract, annotationTabId) {
+  await ensureRehostUploadRules();
   const images = await buildImagePayload(extract, annotationTabId);
   if (!images.length) throw new Error("no images captured to rehost");
 
@@ -859,21 +963,21 @@ async function buildRehostedLinkPayload(extract, annotationTabId) {
     const img = images[i];
     setPhase(
       "fetch_images",
-      `Rehosting image ${i + 1}/${images.length} on Litterbox…`
+      `Rehosting image ${i + 1}/${images.length} (Litterbox/Catbox/ImgBB)…`
     );
-    log(`Rehosting ${i + 1}/${images.length} → Litterbox (${img.filename})`);
-    const uploaded = await uploadImageToLitterbox(img);
+    log(`Rehosting ${i + 1}/${images.length} (${img.filename})…`);
+    const uploaded = await uploadImageForLinks(img);
+    log(`Rehosted ${img.filename} via ${uploaded.host}: ${uploaded.url.slice(0, 80)}`);
     items.push({
       label: imageLinkLabel(img.filename, i, images.length, refsLen),
       url: uploaded.url,
       filename: img.filename,
-      host: "litterbox",
+      host: uploaded.host,
     });
     if (i < images.length - 1) await sleep(350);
   }
-  log(
-    `Prepared ${items.length} Litterbox links for ChatGPT (expiry ${LITTERBOX_EXPIRATION})`
-  );
+  const hosts = [...new Set(items.map((i) => i.host))].join(", ");
+  log(`Prepared ${items.length} public links for ChatGPT via ${hosts}`);
   return items;
 }
 
@@ -1827,7 +1931,7 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
 
   assertRunning();
   if (useLinks) {
-    setPhase("fetch_images", "Capturing + rehosting images on Litterbox…");
+    setPhase("fetch_images", "Capturing + rehosting images…");
     linkItems = await buildRehostedLinkPayload(extract, annId);
   } else {
     setPhase("fetch_images", "Downloading images for ChatGPT paste…");
