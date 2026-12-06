@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.63";
+  const BUILD = "0.2.64";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -1065,40 +1065,64 @@
     return { busy: false, reason: null };
   }
 
+  /** Normalize curly quotes/apostrophes so "I’ll" matches /I'll/. */
+  function normalizeReplyText(text) {
+    return String(text || "")
+      .replace(/[\u2018\u2019\u2032\u00b4]/g, "'")
+      .replace(/[\u201c\u201d\u2033]/g, '"')
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
   /**
    * Status/ack bubbles before the real Winner/Confidence answer (common with
    * ZIP/tool turns). Never treat these as a finished reply.
    */
   function isInterimAck(text) {
-    const t = String(text || "")
-      .replace(/\s+/g, " ")
-      .trim();
+    const t = normalizeReplyText(text);
     if (!t) return true;
     if (/Winner\s*:/i.test(t) && /Confidence\s*:/i.test(t)) return false;
     // Platform-feedback echoes are finished junk, not "still thinking".
     if (isFeedbackEcho(t)) return false;
-    // Locale prefix only / short status.
-    if (/^(O\s+)?ChatGPT\s*(disse|said)\s*:?\s*/i.test(t) && t.length < 220) {
-      const body = t.replace(/^(O\s+)?ChatGPT\s*(disse|said)\s*:?\s*/i, "").trim();
+
+    const withoutLocale = t
+      .replace(/^(O\s+)?ChatGPT\s*(disse|said)\s*:?\s*/i, "")
+      .trim();
+    const body = withoutLocale || t;
+
+    // "I'll check the gallery… then compare…" — planning before the real answer.
+    // Do not require zip/file/image; real replies often omit those words.
+    if (
+      t.length < 500 &&
+      (/^(i'll|i will|let me|i am going to|i'm going to|vou|deixa)\b/i.test(body) ||
+        /^(ok|okay|sure)[,.]?\s+(i'll|i will|let me)\b/i.test(body)) &&
+      /\b(compare|check|analy[sz]e|look|inspect|open|read|extract|review|evaluate|assess)\b/i.test(
+        body
+      )
+    ) {
+      return true;
+    }
+    if (
+      t.length < 400 &&
+      /\b(i'll|i will|let me)\b.{0,120}\b(compare|check|analy[sz]e|look|inspect|review|evaluate)\b/i.test(
+        body
+      )
+    ) {
+      return true;
+    }
+    // Locale-prefixed short status with no answer lines yet.
+    if (/^(O\s+)?ChatGPT\s*(disse|said)\s*:?\s*/i.test(t) && t.length < 280) {
       if (
         !body ||
-        /^(i('ll| will)|let me|i am going to|i'm going to|vou|deixa|ok[,.]?\s|sure[,.]?\s)/i.test(
+        /^(i'll|i will|let me|i am going to|i'm going to|vou|deixa|ok[,.]?\s|sure[,.]?\s)/i.test(
           body
         ) ||
-        /\b(compare|check|analy[sz]e|look|inspect|open|read|extract).{0,40}\b(zip|file|image|attachment)/i.test(
+        /\b(compare|check|analy[sz]e|look|inspect|open|read|extract).{0,40}\b(zip|file|image|attachment|candidate)/i.test(
           body
         )
       ) {
         return true;
       }
-    }
-    if (
-      /^(i('ll| will)|let me|i am going to|i'm going to)\b.{0,80}\b(compare|check|analy[sz]e|look|inspect|open|read)/i.test(
-        t
-      ) &&
-      t.length < 280
-    ) {
-      return true;
     }
     return false;
   }

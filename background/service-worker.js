@@ -2728,12 +2728,18 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
       .slice(0, 160);
     if (preview) log(`Unusable reply preview: ${preview}`, "warn");
 
+    const looksPlanning =
+      /\b(i['’]ll|i will|let me)\b.{0,120}\b(compare|check|analy[sz]e|look|inspect|review|evaluate)\b/i.test(
+        preview
+      ) || /ChatGPT\s*(disse|said)\s*:/i.test(preview);
     const stillWorking =
-      Boolean(reply?.interim) || Boolean(reply?.stillGenerating);
+      Boolean(reply?.interim) ||
+      Boolean(reply?.stillGenerating) ||
+      (looksPlanning && /no Winner\/Confidence/i.test(reply?.reason || ""));
 
-    // Interim/thinking only — wait more; do not re-paste mid-stream.
+    // Interim/planning only — wait more in ALL modes (including step).
     // Do not bump parseAttempts here so nudge/re-paste can still run once.
-    if (state.mode !== MODES.STEP && (state.parseAttempts || 0) < 1 && stillWorking) {
+    if ((state.parseAttempts || 0) < 1 && stillWorking) {
       log(
         `ChatGPT reply unfinished (${reply?.reason || "incomplete"}) — waiting longer (no re-paste)…`,
         "warn"
