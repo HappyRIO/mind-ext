@@ -103,6 +103,17 @@ export const EXPIRE_POLL_MS = 5000;
  * left when a task starts, skip it: wait for expire → click OK → next task.
  */
 export const TASK_MIN_REMAINING_MS = 2 * 60 * 1000;
+/**
+ * Before select/submit, wait a random delay scaled to remaining expire time
+ * so Auto mode does not hammer ChatGPT + the annotation site.
+ * Always leave SUBMIT_PACE_SAFETY_MS on the clock after the delay.
+ */
+export const SUBMIT_PACE_MIN_MS = 10 * 1000;
+export const SUBMIT_PACE_MAX_MS = 75 * 1000;
+export const SUBMIT_PACE_SAFETY_MS = 40 * 1000;
+/** When timer is unknown, still add a small random pause. */
+export const SUBMIT_PACE_UNKNOWN_MIN_MS = 8 * 1000;
+export const SUBMIT_PACE_UNKNOWN_MAX_MS = 25 * 1000;
 
 export const MSG = {
   GET_STATE: "GET_STATE",

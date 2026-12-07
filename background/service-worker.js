@@ -29,6 +29,11 @@ import {
   CHAT_REPLY_HARD_TIMEOUT_MS,
   EXPIRE_POLL_MS,
   TASK_MIN_REMAINING_MS,
+  SUBMIT_PACE_MIN_MS,
+  SUBMIT_PACE_MAX_MS,
+  SUBMIT_PACE_SAFETY_MS,
+  SUBMIT_PACE_UNKNOWN_MIN_MS,
+  SUBMIT_PACE_UNKNOWN_MAX_MS,
   MSG,
 } from "../shared/constants.js";
 import { parseEvaluationReply, isExtraLow, isTie } from "../shared/parse.js";
@@ -152,6 +157,7 @@ const ANNOTATION_PHASES = new Set([
   "skip_expire",
   "skip_short_timer",
   "stale_recover",
+  "pace",
   "select",
   "confirm_select",
   "confirm_submit",
@@ -2300,6 +2306,97 @@ function formatRemaining(ms) {
   return m > 0 ? `${m}m ${s}s` : `${s}s`;
 }
 
+function randomBetween(minMs, maxMs) {
+  const lo = Math.max(0, Math.floor(Number(minMs) || 0));
+  const hi = Math.max(lo, Math.floor(Number(maxMs) || lo));
+  if (hi <= lo) return lo;
+  return lo + Math.floor(Math.random() * (hi - lo + 1));
+}
+
+/**
+ * Random pause before select/submit, scaled to expire time left.
+ * More time left → longer possible wait; low time → skip or short wait.
+ */
+async function paceBeforeAnnotationSubmit(annId) {
+  assertRunning();
+  const timer = await sendToTab(annId, "ANNOTATION_TIMER", undefined, {
+    retries: 1,
+    timeoutMs: 8000,
+    injectTimeoutMs: 8000,
+  }).catch(() => null);
+  const page = await sendToTab(annId, "ANNOTATION_PAGE_STATUS", undefined, {
+    retries: 1,
+    timeoutMs: 8000,
+    injectTimeoutMs: 8000,
+  }).catch(() => null);
+
+  if (timer?.expired || timer?.modalVisible || page?.expired || page?.modalVisible) {
+    return { delayedMs: 0, skipped: true, reason: "expired" };
+  }
+
+  const known = timer?.remainingKnown !== false && timer?.remainingMs != null;
+  const remainingMs = known ? Number(timer.remainingMs) : null;
+  let delayMs = 0;
+
+  if (!Number.isFinite(remainingMs)) {
+    delayMs = randomBetween(SUBMIT_PACE_UNKNOWN_MIN_MS, SUBMIT_PACE_UNKNOWN_MAX_MS);
+    log(`Pace before submit: timer unknown — waiting ${formatRemaining(delayMs)}`);
+  } else {
+    const budget = remainingMs - SUBMIT_PACE_SAFETY_MS;
+    if (budget < SUBMIT_PACE_MIN_MS) {
+      log(
+        `Pace skip: only ${formatRemaining(remainingMs)} left (keep ≥ ${formatRemaining(SUBMIT_PACE_SAFETY_MS)} safety)`
+      );
+      return { delayedMs: 0, skipped: true, remainingMs, reason: "low-timer" };
+    }
+    // Use ~20–55% of the spare budget, clamped to min/max pace.
+    const lo = Math.max(SUBMIT_PACE_MIN_MS, Math.floor(budget * 0.2));
+    const hi = Math.min(SUBMIT_PACE_MAX_MS, Math.floor(budget * 0.55));
+    delayMs = randomBetween(lo, hi);
+    log(
+      `Pace before submit: waiting ${formatRemaining(delayMs)} ` +
+        `(${formatRemaining(remainingMs)} left on timer)`
+    );
+  }
+
+  setPhase(
+    "pace",
+    `Pacing ${formatRemaining(delayMs)} before submit` +
+      (Number.isFinite(remainingMs) ? ` (${formatRemaining(remainingMs)} left)…` : "…")
+  );
+  await showTabForPhase("pace");
+
+  const deadline = Date.now() + delayMs;
+  while (Date.now() < deadline) {
+    assertRunning();
+    const left = deadline - Date.now();
+    await sleep(Math.min(2000, left));
+    if (Date.now() >= deadline) break;
+    // Bail early if the task expired during the wait.
+    const mid = await sendToTab(annId, "ANNOTATION_TIMER", undefined, {
+      retries: 1,
+      timeoutMs: 4000,
+      injectTimeoutMs: 4000,
+    }).catch(() => null);
+    if (mid?.expired || mid?.modalVisible) {
+      log("Pace aborted — task expired during wait", "warn");
+      return { delayedMs: delayMs - Math.max(0, deadline - Date.now()), skipped: true, reason: "expired-mid" };
+    }
+    if (mid?.remainingKnown !== false && Number(mid?.remainingMs) < SUBMIT_PACE_SAFETY_MS) {
+      log(
+        `Pace cut short — ${formatRemaining(mid.remainingMs)} left (safety ${formatRemaining(SUBMIT_PACE_SAFETY_MS)})`
+      );
+      break;
+    }
+  }
+
+  return {
+    delayedMs: delayMs,
+    skipped: false,
+    remainingMs: Number.isFinite(remainingMs) ? remainingMs : null,
+  };
+}
+
 /**
  * ChatGPT needs ~2 minutes. If this task's expire timer is shorter, do not
  * start extract/paste — wait for expire, click the modal OK, then the next pair.
@@ -2993,6 +3090,13 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
   }
 
   assertRunning();
+  // Random delay scaled to expire time — avoid slamming site/ChatGPT when plenty of time left.
+  {
+    const paced = await paceBeforeAnnotationSubmit(annId);
+    if (paced?.reason === "expired" || paced?.reason === "expired-mid") {
+      return recoverFromStaleAnswer("expired during submit pace", paced);
+    }
+  }
   {
     const gate = await ensureAnswerMatchesCurrentTask("select");
     if (!gate.ok) {
