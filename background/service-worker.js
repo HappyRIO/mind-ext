@@ -1367,15 +1367,28 @@ async function pastePromptAndZip(gptId, prompt, zipFile) {
 
   for (let attempt = 1; attempt <= ATTACH_MAX_ATTEMPTS; attempt++) {
     assertRunning();
-    const beforeSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
-      retries: 1,
-      timeoutMs: 10000,
-      injectTimeoutMs: 8000,
-    }).catch(() => null);
+    const beforeSnap = await sendToTab(
+      gptId,
+      "CHATGPT_COMPOSER_SNAPSHOT",
+      { filename: zipFile.filename || ZIP_TASK_FILENAME },
+      {
+        retries: 1,
+        timeoutMs: 10000,
+        injectTimeoutMs: 8000,
+      }
+    ).catch(() => null);
     const beforeCount = beforeSnap?.attachmentCount ?? 0;
-    if (beforeCount >= 1) {
-      result = { ok: true, method: "already-present", attachmentCount: beforeCount };
-      attachmentCount = beforeCount;
+    // ZIP chips were often invisible to the old image-only counter → retries stacked
+    // duplicate task.zip tiles. Also treat filename mention as already attached.
+    const beforeNamed = Boolean(beforeSnap?.mentionsFilename || beforeSnap?.named);
+    if (beforeCount >= 1 || beforeNamed) {
+      result = {
+        ok: true,
+        method: "already-present",
+        attachmentCount: Math.max(beforeCount, beforeNamed ? 1 : 0),
+        named: beforeNamed,
+      };
+      attachmentCount = result.attachmentCount;
       break;
     }
 
@@ -1405,12 +1418,26 @@ async function pastePromptAndZip(gptId, prompt, zipFile) {
       }
     }
 
-    const afterSnap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
-      retries: 1,
-      timeoutMs: 10000,
-      injectTimeoutMs: 8000,
-    }).catch(() => null);
-    attachmentCount = afterSnap?.attachmentCount ?? result?.attachmentCount ?? 0;
+    const afterSnap = await sendToTab(
+      gptId,
+      "CHATGPT_COMPOSER_SNAPSHOT",
+      { filename: zipFile.filename || ZIP_TASK_FILENAME },
+      {
+        retries: 1,
+        timeoutMs: 10000,
+        injectTimeoutMs: 8000,
+      }
+    ).catch(() => null);
+    const named =
+      Boolean(result?.named) ||
+      Boolean(afterSnap?.mentionsFilename) ||
+      Boolean(afterSnap?.named);
+    attachmentCount = Math.max(
+      afterSnap?.attachmentCount ?? 0,
+      result?.after ?? 0,
+      result?.attachmentCount ?? 0,
+      named ? 1 : 0
+    );
     if (result?.ok && attachmentCount >= 1) break;
     if (attempt < ATTACH_MAX_ATTEMPTS) await sleep(800);
   }

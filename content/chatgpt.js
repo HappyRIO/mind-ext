@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.64";
+  const BUILD = "0.2.65";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -179,6 +179,46 @@
     ).length;
   }
 
+  /** Count ZIP / generic file chips (often no <img> preview). */
+  function countFileChips(root) {
+    if (!root) return 0;
+    const nodes = [
+      ...root.querySelectorAll(
+        "[data-attachment], [data-testid*='attachment' i], [role='group'], [aria-label], [title]"
+      ),
+    ];
+    const seen = new Set();
+    let n = 0;
+    for (const el of nodes) {
+      const label =
+        `${el.getAttribute?.("aria-label") || ""} ${el.getAttribute?.("title") || ""} ${el.textContent || ""}`
+          .replace(/\s+/g, " ")
+          .trim()
+          .toLowerCase();
+      if (!label) continue;
+      // Match task.zip / foo.zip / application/zip chips.
+      if (!/\.zip\b/.test(label) && !/application\/zip/.test(label)) {
+        continue;
+      }
+      // Prefer the outermost chip-ish node so children don't double-count.
+      let top = el;
+      let p = el.parentElement;
+      while (p && p !== root && p !== document.body) {
+        const pl =
+          `${p.getAttribute?.("aria-label") || ""} ${p.getAttribute?.("title") || ""} ${p.textContent || ""}`
+            .replace(/\s+/g, " ")
+            .trim()
+            .toLowerCase();
+        if (/\.zip\b/.test(pl) && pl.length <= label.length + 40) top = p;
+        p = p.parentElement;
+      }
+      if (seen.has(top)) continue;
+      seen.add(top);
+      n += 1;
+    }
+    return n;
+  }
+
   function attachmentCount() {
     const form = findComposerForm();
     const dedicated =
@@ -199,6 +239,7 @@
         countRemoveButtons(dedicated),
         dedicated.querySelectorAll("[data-attachment]").length,
         dedicated.querySelectorAll("[data-testid*='attachment' i]").length,
+        countFileChips(dedicated),
       ];
       const best = Math.max(0, ...counts);
       if (best) return best;
@@ -209,11 +250,15 @@
     if (!form) return 0;
     const stagedImgs = [...form.querySelectorAll("img")].filter(isLikelyAttachmentImage);
     const removeBtns = countRemoveButtons(form);
+    const fileChips = countFileChips(form);
     const namedGroups = [...form.querySelectorAll('[role="group"]')].filter((g) => {
       const label = `${g.getAttribute("aria-label") || ""} ${g.textContent || ""}`;
-      return /\.(png|jpe?g|gif|webp)/i.test(label) || /image|photo|file|attachment/i.test(label);
+      return (
+        /\.(png|jpe?g|gif|webp|zip)\b/i.test(label) ||
+        /image|photo|file|attachment|\.zip\b/i.test(label)
+      );
     });
-    return Math.max(stagedImgs.length, removeBtns, namedGroups.length);
+    return Math.max(stagedImgs.length, removeBtns, namedGroups.length, fileChips);
   }
 
   function attachmentMentionsFilename(filename) {
@@ -869,14 +914,20 @@
     };
   }
 
-  function composerSnapshot() {
+  function composerSnapshot(opts = {}) {
     const composer = findComposer();
     const text = composerText(composer);
+    const filename = opts?.filename || "";
+    const mentionsFilename = filename
+      ? attachmentMentionsFilename(filename)
+      : attachmentMentionsFilename("task.zip");
     return {
       hasComposer: Boolean(composer),
       text,
       textLength: text.length,
       attachmentCount: attachmentCount(),
+      mentionsFilename,
+      named: mentionsFilename,
       busy: isChatgptBusy(),
     };
   }
@@ -1597,7 +1648,11 @@
           return { ok: true, ...snap };
         }
         case "CHATGPT_COMPOSER_SNAPSHOT":
-          return { ok: true, ...composerSnapshot(), hasComposer: Boolean(findComposer()) };
+          return {
+            ok: true,
+            ...composerSnapshot({ filename: payload?.filename || "task.zip" }),
+            hasComposer: Boolean(findComposer()),
+          };
         case "CHATGPT_SEND":
           return sendMessage();
         case "CHATGPT_WAIT_REPLY":
