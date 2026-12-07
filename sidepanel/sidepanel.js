@@ -24,6 +24,7 @@ const els = {
   btnConfirm: $("btnConfirm"),
   btnRetry: $("btnRetry"),
   btnProbe: $("btnProbe"),
+  btnHistory: $("btnHistory"),
   btnCopyLog: $("btnCopyLog"),
   pageState: $("pageState"),
   expiredState: $("expiredState"),
@@ -298,6 +299,10 @@ els.btnRetry.addEventListener("click", async () => {
 els.btnProbe.addEventListener("click", async () => {
   const res = await send(MSG.PROBE_STATUS);
   render(res?.state || (await send(MSG.GET_STATE)));
+});
+
+els.btnHistory?.addEventListener("click", async () => {
+  await send(MSG.OPEN_HISTORY);
 });
 
 els.btnCopyLog.addEventListener("click", () => {

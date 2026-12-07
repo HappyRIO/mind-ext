@@ -38,6 +38,14 @@ import {
 } from "../shared/constants.js";
 import { parseEvaluationReply, isExtraLow, isTie } from "../shared/parse.js";
 import { base64ToBytes, bytesToBase64, buildZipStore } from "../shared/zip.js";
+import {
+  STORAGE_HISTORY,
+  HISTORY_MAX_ENTRIES,
+  makeHistoryEntry,
+  groupHistoryByStage,
+  buildStageCsv,
+  stageCsvFilename,
+} from "../shared/history.js";
 
 const state = {
   mode: DEFAULT_MODE,
@@ -2306,6 +2314,132 @@ function formatRemaining(ms) {
   return m > 0 ? `${m}m ${s}s` : `${s}s`;
 }
 
+async function loadHistoryEntries() {
+  const data = await chrome.storage.local.get(STORAGE_HISTORY);
+  return Array.isArray(data[STORAGE_HISTORY]) ? data[STORAGE_HISTORY] : [];
+}
+
+async function saveHistoryEntries(entries) {
+  const trimmed =
+    entries.length > HISTORY_MAX_ENTRIES
+      ? entries.slice(entries.length - HISTORY_MAX_ENTRIES)
+      : entries;
+  await chrome.storage.local.set({ [STORAGE_HISTORY]: trimmed });
+  return trimmed;
+}
+
+async function writeStageCsvFile(group) {
+  const csv = buildStageCsv(group);
+  const filename = stageCsvFilename(group.date, group.stage);
+  const url = `data:text/csv;charset=utf-8,${encodeURIComponent(csv)}`;
+  try {
+    const downloadId = await chrome.downloads.download({
+      url,
+      filename,
+      conflictAction: "overwrite",
+      saveAs: false,
+    });
+    return { ok: true, filename, downloadId };
+  } catch (err) {
+    return { ok: false, filename, reason: String(err?.message || err) };
+  }
+}
+
+async function exportHistoryGroups(entries, { onlyDate = null, onlyStage = null } = {}) {
+  const groups = groupHistoryByStage(entries).filter((g) => {
+    if (onlyDate && g.date !== onlyDate) return false;
+    if (onlyStage && g.stage !== onlyStage) return false;
+    return true;
+  });
+  const results = [];
+  for (const g of groups) {
+    results.push(await writeStageCsvFile(g));
+  }
+  return results;
+}
+
+/**
+ * Append one graded/advanced task row and rewrite that day's stage CSV
+ * under Downloads/mindrift-history/.
+ */
+async function recordTaskHistory({
+  stage,
+  taskLabel,
+  winner,
+  confidence,
+  feedback,
+  fingerprint,
+} = {}) {
+  try {
+    const entry = makeHistoryEntry({
+      stage,
+      taskLabel,
+      winner,
+      confidence,
+      feedback,
+      fingerprint,
+    });
+    const entries = await loadHistoryEntries();
+    entries.push(entry);
+    await saveHistoryEntries(entries);
+    const group = groupHistoryByStage(entries).find(
+      (g) => g.date === entry.date && g.stage === entry.stage
+    );
+    if (group) {
+      const written = await writeStageCsvFile(group);
+      if (written.ok) {
+        log(`History → ${written.filename} (${entry.feedback} ${entry.winner})`);
+      } else {
+        log(`History file write failed: ${written.reason}`, "warn");
+      }
+    }
+    chrome.runtime
+      .sendMessage({ type: MSG.STATE_CHANGED, state: publicState() })
+      .catch(() => {});
+    return { ok: true, entry };
+  } catch (err) {
+    log(`History record failed: ${err?.message || err}`, "warn");
+    return { ok: false, reason: String(err?.message || err) };
+  }
+}
+
+async function historyContextFromPage(annId) {
+  const page = await sendToTab(annId, "ANNOTATION_PAGE_STATUS", undefined, {
+    retries: 1,
+    timeoutMs: 5000,
+    injectTimeoutMs: 5000,
+  }).catch(() => null);
+  const phase = String(page?.phase || page?.progress?.phase || "").toLowerCase();
+  let stage = "Live";
+  if (page?.training || phase.includes("train")) stage = "Training";
+  else if (page?.exam || phase.includes("exam")) stage = "Exam";
+
+  const p = page?.progress;
+  let taskLabel = "—";
+  if (Number.isFinite(p?.current) && Number.isFinite(p?.total)) {
+    taskLabel = `${p.current}/${p.total}`;
+  } else if (Number.isFinite(p?.completed)) {
+    taskLabel = String(Math.max(1, Math.floor(p.completed)));
+  } else if (Number.isFinite(state.taskIndex)) {
+    taskLabel = String(state.taskIndex + 1);
+  }
+
+  return {
+    stage,
+    taskLabel,
+    fingerprint: page?.fingerprint || "",
+    page,
+  };
+}
+
+function historyWinnerConfidence(choice, parse = state.lastParse) {
+  const winner = choiceLabel(choice ?? parse?.choice);
+  const confidence = parse?.confidenceNote
+    ? `${parse.confidence} (${parse.confidenceNote})`
+    : parse?.confidence || "—";
+  return { winner, confidence };
+}
+
 function randomBetween(minMs, maxMs) {
   const lo = Math.max(0, Math.floor(Number(minMs) || 0));
   const hi = Math.max(lo, Math.floor(Number(maxMs) || lo));
@@ -2903,29 +3037,84 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
       finishedJunk
     ) {
       state.parseAttempts = 1;
-      log(
-        `ChatGPT finished without Winner/Confidence` +
-          (reply?.feedbackEcho ? " (training-feedback echo)" : "") +
-          ` — nudging for answer format…`,
-        "warn"
-      );
-      const nudged = await nudgeChatgptForAnswer(gptId);
-      if (nudged?.ok) {
-        reply = nudged;
-      } else {
-        log(
-          `Nudge failed (${nudged?.reason || "no reply"}) — auto-retry paste+send once…`,
-          "warn"
-        );
-        return runOneTask({ preserveParseAttempts: true });
+      // Prefer waiting / safe nudge over a blind full re-paste while GPT may still be working.
+      {
+        const probe = await probeChatgptReply(gptId);
+        if (probe?.busy || probe?.interim) {
+          log(
+            `ChatGPT still ${probe.busyReason || "working"} after incomplete read — waiting (no nudge paste)…`,
+            "warn"
+          );
+          const more = await waitForExistingChatgptReply(
+            gptId,
+            before?.messageCount ?? 0
+          );
+          if (more?.ok) reply = more;
+          else reply = more || reply;
+        } else {
+          log(
+            `ChatGPT finished without Winner/Confidence` +
+              (reply?.feedbackEcho ? " (training-feedback echo)" : "") +
+              ` — nudging for answer format…`,
+            "warn"
+          );
+          const nudged = await nudgeChatgptForAnswer(gptId, {
+            previousCount: before?.messageCount ?? 0,
+          });
+          if (nudged?.ok) {
+            reply = nudged;
+          } else {
+            log(
+              `Nudge failed (${nudged?.reason || "no reply"}) — auto-retry paste+send once…`,
+              "warn"
+            );
+            return runOneTask({ preserveParseAttempts: true });
+          }
+        }
       }
     } else if (!reply?.ok && state.mode !== MODES.STEP && (state.parseAttempts || 0) < 1) {
       state.parseAttempts = 1;
-      log(
-        `ChatGPT reply unusable (${reply?.reason || "no reply"}) — auto-retry paste+send once…`,
-        "warn"
-      );
-      return runOneTask({ preserveParseAttempts: true });
+      // Last chance: if GPT is busy, wait instead of immediately re-pasting the whole task.
+      {
+        const probe = await probeChatgptReply(gptId);
+        if (probe?.busy || probe?.interim || probe?.complete) {
+          log(
+            probe?.complete
+              ? "Answer appeared before re-paste — using it"
+              : `ChatGPT still ${probe.busyReason || "working"} — waiting before any re-paste…`,
+            "warn"
+          );
+          if (probe?.complete && probe?.text) {
+            reply = {
+              ok: true,
+              text: probe.text,
+              messageCount: probe.messageCount,
+              waitedMs: 0,
+              early: true,
+              fromProbe: true,
+            };
+          } else {
+            const more = await waitForExistingChatgptReply(
+              gptId,
+              before?.messageCount ?? 0
+            );
+            if (more?.ok) reply = more;
+            else {
+              log(
+                `Wait after unusable reply failed (${more?.reason || "no reply"}) — auto-retry paste+send once…`,
+                "warn"
+              );
+              return runOneTask({ preserveParseAttempts: true });
+            }
+          }
+        } else {
+          log(
+            `ChatGPT reply unusable (${reply?.reason || "no reply"}) — auto-retry paste+send once…`,
+            "warn"
+          );
+          return runOneTask({ preserveParseAttempts: true });
+        }
+      }
     } else if (!reply?.ok) {
       throw new Error(
         `${reply?.reason || "no reply"}` +
@@ -3258,22 +3447,101 @@ async function waitForTrainingNextSettled(annId, fpAtFeedback, timeoutMs = 12000
   return { ok: false, reason: "timeout waiting after To the next task" };
 }
 
+async function probeChatgptReply(gptId) {
+  return sendToTab(gptId, "CHATGPT_PROBE_REPLY", undefined, {
+    retries: 1,
+    timeoutMs: 10000,
+    injectTimeoutMs: 10000,
+  }).catch((err) => ({
+    ok: false,
+    reason: String(err?.message || err),
+  }));
+}
+
+async function waitForExistingChatgptReply(gptId, previousCount) {
+  setPhase("wait_reply", "ChatGPT still working — waiting for Winner/Confidence…");
+  return sendToTab(
+    gptId,
+    "CHATGPT_WAIT_REPLY",
+    {
+      previousCount: previousCount ?? 0,
+      timeoutMs: CHAT_REPLY_TIMEOUT_MS,
+      hardTimeoutMs: CHAT_REPLY_HARD_TIMEOUT_MS,
+    },
+    {
+      retries: 1,
+      timeoutMs: Math.max(CHAT_REPLY_HARD_TIMEOUT_MS + 15000, 120000),
+      injectTimeoutMs: 20000,
+    }
+  );
+}
+
 /**
- * Text-only reminder when ChatGPT finished a turn without Winner/Confidence
- * (common after training-feedback echoes).
+ * Text-only reminder when ChatGPT finished a turn without Winner/Confidence.
+ * Never paste/send while the current turn is still generating — that left
+ * orphan nudge text in the composer and raced the real answer.
  */
-async function nudgeChatgptForAnswer(gptId) {
+async function nudgeChatgptForAnswer(gptId, { previousCount = 0 } = {}) {
   assertRunning();
-  setPhase("paste", "Nudging ChatGPT for Winner/Confidence…");
   await showTabForPhase("paste");
 
+  // 1) If an answer already landed (or is still generating), do not paste a nudge.
+  {
+    const probe = await probeChatgptReply(gptId);
+    if (probe?.complete && probe?.text) {
+      log("Nudge skipped — Winner/Confidence already present");
+      return {
+        ok: true,
+        text: probe.text,
+        messageCount: probe.messageCount,
+        waitedMs: 0,
+        early: true,
+        fromProbe: true,
+      };
+    }
+    if (probe?.busy || probe?.interim) {
+      log(
+        `Nudge skipped — ChatGPT still ${probe.busyReason || "working"}; waiting on current reply…`,
+        "warn"
+      );
+      return waitForExistingChatgptReply(gptId, previousCount);
+    }
+  }
+
+  setPhase("paste", "Nudging ChatGPT for Winner/Confidence…");
   const idle = await ensureChatgptIdleForPaste(gptId, {
     timeoutMs: 120000,
     label: "answer nudge",
     hardFail: false,
   });
-  if (!idle?.ok) {
-    return { ok: false, reason: idle?.reason || "ChatGPT stayed busy before nudge" };
+
+  // After idle wait, the original reply may have completed — use it.
+  {
+    const probe = await probeChatgptReply(gptId);
+    if (probe?.complete && probe?.text) {
+      log("Nudge skipped after idle — Winner/Confidence arrived");
+      // Clear any half-typed draft so it cannot be sent later by accident.
+      await sendToTab(gptId, "CHATGPT_CLEAR_COMPOSER", undefined, {
+        retries: 1,
+        timeoutMs: 10000,
+        injectTimeoutMs: 8000,
+      }).catch(() => null);
+      return {
+        ok: true,
+        text: probe.text,
+        messageCount: probe.messageCount,
+        waitedMs: idle?.waitedMs || 0,
+        early: true,
+        fromProbe: true,
+      };
+    }
+    if (!idle?.ok || probe?.busy) {
+      log(
+        `Nudge deferred — ChatGPT ${probe?.busyReason || idle?.reason || "busy"}; waiting…`,
+        "warn"
+      );
+      return waitForExistingChatgptReply(gptId, previousCount);
+    }
   }
 
   const body = withEvalSuffix(
@@ -3289,7 +3557,14 @@ async function nudgeChatgptForAnswer(gptId) {
     { prompt: body, images: [], pasteGapMs: 400 },
     { retries: 2, timeoutMs: 60000, injectTimeoutMs: 15000 }
   );
-  if (!paste?.ok) return { ok: false, reason: paste?.reason || "nudge paste failed" };
+  if (!paste?.ok) {
+    // Paste refused (often busy) — wait for the in-flight answer instead.
+    if (/busy|still/i.test(paste?.reason || "")) {
+      log(`Nudge paste blocked (${paste.reason}) — waiting for current reply…`, "warn");
+      return waitForExistingChatgptReply(gptId, previousCount);
+    }
+    return { ok: false, reason: paste?.reason || "nudge paste failed" };
+  }
 
   const before = await sendToTab(gptId, "CHATGPT_MESSAGE_COUNT", undefined, {
     timeoutMs: 15000,
@@ -3299,22 +3574,35 @@ async function nudgeChatgptForAnswer(gptId) {
     timeoutMs: 30000,
     injectTimeoutMs: 15000,
   });
-  if (!sent?.ok) return { ok: false, reason: sent?.reason || "nudge send failed" };
+  if (!sent?.ok) {
+    // Classic race: nudge text sitting in composer, Send disabled while GPT finishes.
+    log(
+      `Nudge send blocked (${sent?.reason || "busy"}) — clearing draft and waiting for current reply…`,
+      "warn"
+    );
+    await sendToTab(gptId, "CHATGPT_CLEAR_COMPOSER", undefined, {
+      retries: 1,
+      timeoutMs: 10000,
+      injectTimeoutMs: 8000,
+    }).catch(() => null);
+    const probe = await probeChatgptReply(gptId);
+    if (probe?.complete && probe?.text) {
+      return {
+        ok: true,
+        text: probe.text,
+        messageCount: probe.messageCount,
+        waitedMs: 0,
+        early: true,
+        fromProbe: true,
+      };
+    }
+    return waitForExistingChatgptReply(gptId, previousCount);
+  }
 
   setPhase("wait_reply", "Waiting for nudged Winner/Confidence…");
-  const reply = await sendToTab(
+  const reply = await waitForExistingChatgptReply(
     gptId,
-    "CHATGPT_WAIT_REPLY",
-    {
-      previousCount: before?.messageCount ?? 0,
-      timeoutMs: CHAT_REPLY_TIMEOUT_MS,
-      hardTimeoutMs: CHAT_REPLY_HARD_TIMEOUT_MS,
-    },
-    {
-      retries: 1,
-      timeoutMs: Math.max(CHAT_REPLY_HARD_TIMEOUT_MS + 15000, 120000),
-      injectTimeoutMs: 20000,
-    }
+    before?.messageCount ?? previousCount
   );
   if (reply?.ok) {
     log(`Nudge produced answer (${reply.text?.length || 0} chars)`);
@@ -3440,6 +3728,18 @@ async function handleAfterSubmit({
 
   if (feedback?.kind === "advanced") {
     log("Task advanced without training feedback (production path)");
+    {
+      const ctx = await historyContextFromPage(annId);
+      const { winner, confidence } = historyWinnerConfidence(submittedChoice);
+      await recordTaskHistory({
+        stage: ctx.stage,
+        taskLabel: ctx.taskLabel,
+        winner,
+        confidence,
+        feedback: "none",
+        fingerprint: ctx.fingerprint || fpBefore,
+      });
+    }
     return { skipped: false, hitComplete: false };
   }
 
@@ -3450,6 +3750,18 @@ async function handleAfterSubmit({
     Boolean(feedback?.hasNextTask);
 
   if (trainingLike && (feedback?.kind === "correct" || feedback?.hasNextTask)) {
+    {
+      const ctx = await historyContextFromPage(annId);
+      const { winner, confidence } = historyWinnerConfidence(submittedChoice);
+      await recordTaskHistory({
+        stage: ctx.stage,
+        taskLabel: ctx.taskLabel,
+        winner,
+        confidence,
+        feedback: feedback?.kind === "correct" || feedback?.training ? "pass" : "none",
+        fingerprint: ctx.fingerprint || fpBefore,
+      });
+    }
     if (feedback.text) {
       const pasted = await pasteFeedbackToChatgpt(gptId, feedback.text);
       if (!pasted.ok) log(`Feedback paste skipped: ${pasted.reason}`, "warn");
@@ -3492,6 +3804,18 @@ async function handleAfterSubmit({
       `Training feedback: WRONG (attempt ${retryDepth + 1}) — paste to ChatGPT and select other image`,
       "warn"
     );
+    {
+      const ctx = await historyContextFromPage(annId);
+      const { winner, confidence } = historyWinnerConfidence(submittedChoice);
+      await recordTaskHistory({
+        stage: ctx.stage,
+        taskLabel: ctx.taskLabel,
+        winner,
+        confidence,
+        feedback: "fail",
+        fingerprint: ctx.fingerprint || fpBefore,
+      });
+    }
     if (feedback.text) {
       // Don't wait for ChatGPT's ack here — annotation retry must stay ahead of expire.
       const pasted = await pasteFeedbackToChatgpt(gptId, feedback.text, {
@@ -3773,6 +4097,34 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       case MSG.RETRY: {
         resolveConfirm("retry");
         return { ok: true };
+      }
+      case MSG.GET_HISTORY: {
+        const entries = await loadHistoryEntries();
+        return {
+          ok: true,
+          entries,
+          groups: groupHistoryByStage(entries),
+          dir: "Downloads/mindrift-history",
+        };
+      }
+      case MSG.CLEAR_HISTORY: {
+        await chrome.storage.local.set({ [STORAGE_HISTORY]: [] });
+        return { ok: true, entries: [], groups: [] };
+      }
+      case MSG.EXPORT_HISTORY: {
+        const entries = await loadHistoryEntries();
+        const results = await exportHistoryGroups(entries, {
+          onlyDate: payload?.date || null,
+          onlyStage: payload?.stage || null,
+        });
+        const okCount = results.filter((r) => r.ok).length;
+        log(`History export: ${okCount}/${results.length} CSV file(s) → Downloads/mindrift-history`);
+        return { ok: true, results, dir: "Downloads/mindrift-history" };
+      }
+      case MSG.OPEN_HISTORY: {
+        const url = chrome.runtime.getURL("history/history.html");
+        await chrome.tabs.create({ url, active: true });
+        return { ok: true, url };
       }
       case "OFFSCREEN_PING": {
         // Regular expire-timer refresh from the annotation site

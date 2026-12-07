@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mindrift History</title>
+    <link rel="stylesheet" href="history.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div>
+        <div class="brand">Mindrift History</div>
+        <div id="subtitle" class="sub">Saved to Downloads/mindrift-history/</div>
+      </div>
+      <div class="top-actions">
+        <button id="btnExport" type="button" class="ghost">Re-export CSVs</button>
+        <button id="btnClear" type="button" class="danger">Clear</button>
+        <button id="btnRefresh" type="button" class="primary">Refresh</button>
+      </div>
+    </header>
+
+    <section class="filters">
+      <label>
+        Stage
+        <select id="filterStage">
+          <option value="">All</option>
+          <option value="Training">Training</option>
+          <option value="Exam">Exam</option>
+          <option value="Live">Live</option>
+        </select>
+      </label>
+      <label>
+        Date
+        <select id="filterDate">
+          <option value="">All</option>
+        </select>
+      </label>
+    </section>
+
+    <main id="groups" class="groups"></main>
+    <p id="empty" class="empty hidden">No history yet. Completed tasks will appear here and as CSV files.</p>
+
+    <script type="module" src="history.js"></script>
+  </body>
+</html>

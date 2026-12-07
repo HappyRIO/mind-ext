@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.66";
+  const BUILD = "0.2.68";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -1667,6 +1667,22 @@
         case "CHATGPT_GET_LAST_REPLY": {
           const msgs = getAssistantMessages();
           return { ok: true, text: msgs[msgs.length - 1] || "", messageCount: msgs.length };
+        }
+        case "CHATGPT_PROBE_REPLY": {
+          const busy = isChatgptBusy();
+          const latest = latestAssistantText();
+          const key = earlyAnswerKey(latest.text);
+          return {
+            ok: true,
+            text: latest.text || "",
+            messageCount: latest.count,
+            busy: Boolean(busy.busy),
+            busyReason: busy.reason || null,
+            complete: Boolean(key),
+            earlyKey: key,
+            interim: isInterimAck(latest.text),
+            feedbackEcho: isFeedbackEcho(latest.text),
+          };
         }
         case "CHATGPT_MESSAGE_COUNT":
           return { ok: true, messageCount: getAssistantMessages().length };
