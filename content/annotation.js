@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.71";
+  const BUILD = "0.2.73";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -897,15 +897,41 @@
       const header = panel?.querySelector(".panel-header") || radio;
       pointerClick(radio);
       if (!radio.checked) pointerClick(header);
+      if (!radio.checked) pointerClick(panel);
       radio.checked = true;
       radio.dispatchEvent(new Event("input", { bubbles: true }));
       radio.dispatchEvent(new Event("change", { bubbles: true }));
     }
-    if (otherRadio?.checked) otherRadio.checked = false;
+    if (otherRadio) {
+      otherRadio.checked = false;
+      otherRadio.dispatchEvent(new Event("input", { bubbles: true }));
+      otherRadio.dispatchEvent(new Event("change", { bubbles: true }));
+    }
     panel?.classList.add("selected");
     otherPanel?.classList.remove("selected");
 
-    const label = textOf(panel?.querySelector(".panel-header")) || (which === "B" ? "Generated image 2" : "Generated image 1");
+    // Hotkey 1 / 2 is the documented selector on this page.
+    try {
+      const key = which === "B" ? "2" : "1";
+      const opts = {
+        key,
+        code: `Digit${key}`,
+        keyCode: key.charCodeAt(0),
+        which: key.charCodeAt(0),
+        bubbles: true,
+        cancelable: true,
+      };
+      (document.querySelector(".task-root") || document.body).dispatchEvent(
+        new KeyboardEvent("keydown", opts)
+      );
+      window.dispatchEvent(new KeyboardEvent("keydown", opts));
+    } catch {
+      // ignore
+    }
+
+    const label =
+      textOf(panel?.querySelector("#panel-label-1, #panel-label-2, .panel-header")) ||
+      (which === "B" ? "Generated image 2" : "Generated image 1");
     const selected = Boolean(radio.checked) && !otherRadio?.checked;
     return {
       ok: selected,
@@ -917,6 +943,23 @@
       method: "selected-image-radio",
       reason: selected ? undefined : "failed to check selected_image radio",
     };
+  }
+
+  function pressSubmitEnter() {
+    const form = document.querySelector(SELECTORS.form) || document.querySelector(".task-root");
+    const target = form || document.body;
+    const opts = {
+      key: "Enter",
+      code: "Enter",
+      keyCode: 13,
+      which: 13,
+      bubbles: true,
+      cancelable: true,
+    };
+    target.dispatchEvent(new KeyboardEvent("keydown", opts));
+    target.dispatchEvent(new KeyboardEvent("keypress", opts));
+    target.dispatchEvent(new KeyboardEvent("keyup", opts));
+    window.dispatchEvent(new KeyboardEvent("keydown", opts));
   }
 
   async function clickPanel(which, expectedFingerprint) {
@@ -963,8 +1006,27 @@
       };
     }
 
-    const btn = document.querySelector(SELECTORS.submit);
-    if (!btn) return { ok: false, reason: "submit button missing" };
+    const form =
+      document.querySelector(SELECTORS.form) ||
+      document.querySelector(".task-root")?.closest("form");
+    const btn =
+      document.querySelector(SELECTORS.submit) ||
+      form?.querySelector('button[type="submit"], input[type="submit"]');
+    if (!btn && !form) return { ok: false, reason: "submit button missing" };
+
+    // Visual Excellence will not submit until selected_image is set.
+    if (detectTaskKind() === TASK_KINDS.VISUAL) {
+      const chosen = document.querySelector(
+        '#labelForm input[name="selected_image"]:checked, .task-root input[name="selected_image"]:checked'
+      );
+      if (!chosen) {
+        return {
+          ok: false,
+          reason: "cannot submit — no selected_image radio is checked",
+          fingerprint: match.fingerprint,
+        };
+      }
+    }
 
     const waitStart = Date.now();
     while (isSubmitBlocked() && Date.now() - waitStart < 35000) {
@@ -983,8 +1045,34 @@
       };
     }
 
-    btn.click();
-    return { ok: true, fingerprint: again.fingerprint };
+    // Prefer a real click on #submitBtn (Visual Excellence / Prompt A/B).
+    if (btn) {
+      pointerClick(btn);
+      await sleep(80);
+      try {
+        btn.click();
+      } catch {
+        // ignore
+      }
+    } else if (form?.requestSubmit) {
+      form.requestSubmit();
+    } else {
+      pressSubmitEnter();
+    }
+
+    // Page docs also use Enter after choosing 1/2 — fallback if the click was ignored.
+    if (detectTaskKind() === TASK_KINDS.VISUAL) {
+      await sleep(120);
+      if (matchExpectedTask(expectedFingerprint).ok) {
+        pressSubmitEnter();
+      }
+    }
+
+    return {
+      ok: true,
+      fingerprint: again.fingerprint,
+      method: btn ? "submit-button" : "enter",
+    };
   }
 
   function isExpirationModalVisible() {

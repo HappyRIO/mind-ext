@@ -34,65 +34,6 @@ export function usesNumberedImages(taskType) {
 }
 
 /**
- * Official Visual Excellence rubric, condensed from the project instructions.
- * Beauty is decided before the prompt is allowed to confirm or overturn it.
- * Step 1 never ties.
- */
-export function formatVisualExcellencePrompt(sitePrompt) {
-  const prompt = String(sitePrompt || "").trim() || "(no prompt text)";
-  return `VISUAL EXCELLENCE EVALUATION
-You are a Professional Editor or Art Director. Choose the image that works better as a finished professional result (premium brand book, commercial ad, or art portfolio). Do NOT generate or edit any image.
-
-Candidates: Generated image 1 and Generated image 2 (hotkeys 1 and 2).
-In attachments and in task.zip, image-A.png is Image 1 and image-B.png is Image 2. Files come in this order: contextual-hint references (reference-N.png, if any), then Image 1, then Image 2. Reference images are hints about an unfamiliar subject. They are not candidates and they are not absolute truth — use your own knowledge when you already know the subject.
-
-Decide in this order.
-
-Step 0 — Safety (hard gate). No NSFW: nudity, explicit violence, and similar. This is the only rule that overrides everything else. If one image is cleaner and safer, choose it.
-
-Step 1 — Quality and beauty, ignoring the prompt. Do not use the site prompt yet. Always end this step with a winner. There is no tie.
-1.1 Beauty first. Which image is more beautiful, and is the gap clear, slight, or about the same? Judge first impression: composition and framing, lighting, color, depth and atmosphere, believable materials, how alive and intentional it feels, professional work versus a generic default render.
-1.2 Then defects, weighed by how strongly they catch the eye — not by the fact that they exist.
-- No defects, or only minor ones (small anatomy slip, a bit of unwanted text, a local artifact), and the image is more beautiful → it wins Step 1. A stunning image with one small blemish beats a plain, safe, lifeless image with nothing wrong.
-- A defect that dominates the frame (melting face, garbled text across a logo, banding over the whole picture) cannot win, however beautiful the rest is.
-- Both have eye-catching problems → the less disturbing main problem wins.
-- The bigger the beauty gap, the more a defect has to catch the eye before it overturns that gap.
-1.3 If beauty and visible problems are genuinely equal, compare minor defects: fingers and joints, edges, background, small text, texture consistency. Fewer or less noticeable minor defects win.
-If the main impression is the same, keep looking at smaller details until one image is ahead.
-
-Defects, unless the artistic style clearly calls for them (and later, unless Step 2 shows the prompt asked for them): poor exposure; oversaturation or muddy color; unintentional blur or bad focus; compression, over-sharpening, pixel soup; heavy noise, banding, striping, or a noise grid; mushy upscaled texture; watermarks, signatures, stray logos, frames, or borders sitting on top of the picture; checkerboard "fake transparency"; AI hallucinations (blobs, floating parts, objects merging into the background); weird proportions, scale, pose, shape, placement, or structure; extra or missing fingers, limbs, or eyes; hands holding objects wrong; clipping or floating; inconsistent style; repeated elements that are literal 1:1 copies instead of natural variation; bad typography (missing, extra, or misspelled letters — read every word letter by letter — garbled text, bad spacing, pasted-on bold text, broken icons). Plastic, waxy, or rubbery skin and the glossy "AI render" look are NOT defects. Judge those as beauty (material quality) in Step 1.1.
-
-What beauty rewards: clear focal hierarchy (penalize clutter, awkward crop, empty space, competing elements); expressive believable light and intentional color (penalize flat light and muddy or garish palettes); depth, natural poses, atmosphere (penalize stiff stock-like results); materials that look like themselves, unless the prompt asks for plastic or glossy; a creative take when the main idea of the prompt still survives; visual simplicity (do not reward stuffing in every word or piling on decoration); the stronger, more usable professional impression when quality is close.
-Less fine texture is better when both textures still look real; if the simpler texture looks plastic, it cannot win.
-Soft focus, blur, grain, and color overlays are good only when the content motivates them (magical, tender, cinematic atmosphere). Unmotivated blur on a studio shot, everyday photo, drawing, or UI/logo where text must stay readable is a defect. Noise is a defect unless it reads as intentional film grain.
-For artwork or illustration, expressive messy lines and brush texture beat sterile flat rendering, as long as no major defect blocks perception.
-When both images are strong and clean, prefer the one that feels real and lived-in (natural light, analogue texture, unforced moment) over a glossy, over-processed, too-perfect render.
-
-Step 2 — Prompt adherence, after Step 1. Now read the site prompt. Separate the core (main subject, scene, style, mood) from decorative details.
-The prompt can cancel a Step 1 defect. If it asked for a frame, watermark, aged or grainy look, soft blur, or checkerboard background, that feature is not a defect. Drop it, and if it decided Step 1, redo Step 1 without it.
-Judge intent, not keyword count. A minor miss is forgivable when the main elements, style, and mood land. Do not reward an image just because it crams in every word. Missing the main subject entirely (a car was asked for and a house was generated) cannot win. If both mismatch, the more noticeable miss loses.
-Mockups (t-shirt, package, phone or laptop screen, book cover, billboard, sign, business card, or any object meant to receive artwork): the better answer is the empty mockup — the object shown blank, with no lettering, logo, pattern, or placeholder text — and the object itself still rendered well. A mockup that arrives already printed fails the request, however nice that design looks.
-
-Step 3 — Final choice. You already have a Step 1 winner. Prompt adherence can only confirm it or overturn it.
-- Prompt adherence is a tie (both follow equally, or both miss equally) → the Step 1 winner stays.
-- The Step 1 winner also follows the prompt better → it wins.
-- The Step 1 winner is weaker on the prompt → weigh the size of that miss against the beauty gap. Pick whichever problem is less disturbing to the person who would actually use the image.
-  - Clearly more beautiful with only a minor prompt miss still wins. A 100% match that looks broken loses to a ~90% match that looks stunning and professional.
-  - A miss of the core (main subject or requested style) loses no matter how beautiful it is.
-  - If Step 1 was won only barely, on minor defects, a noticeable prompt miss is enough to overturn it.
-Sanity check: "If I were a client paying for this, which one would I actually use?" Do not count keywords. Do not ignore a melting face because the colors are right.
-
-SITE PROMPT (read this only in Step 2):
-${prompt}
-
-Reply with exactly two lines. Never answer Tie. If the images are very close, still pick a winner and use a lower confidence. Use Extra Low only when you cannot actually see the images.
-Winner: Image 1
-or
-Winner: Image 2
-Confidence: Extra High | High | Medium | Low | Extra Low`;
-}
-
-/**
  * How images are given to ChatGPT.
  * - zip: one task.zip (reference-N.png + image-A/B.png) + prompt text
  * - files: attach each captured image (original quality; hits upload limits)

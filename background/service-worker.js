@@ -5,7 +5,6 @@ import {
   DEFAULT_TASK_TYPE,
   TASK_TYPE_LABELS,
   usesNumberedImages,
-  formatVisualExcellencePrompt,
   IMAGE_INPUT,
   DEFAULT_IMAGE_INPUT,
   IMAGE_INPUT_LABELS,
@@ -121,16 +120,12 @@ function maxTasksCap() {
 
 /**
  * Task-specific instructions pasted with the site prompt.
- * Visual Excellence gets the full beauty-first rubric.
+ * Visual Excellence / Prompt A/B: paste the site prompt only — the ChatGPT
+ * project chat already holds the evaluation rules.
  * SBS response keeps the short evaluation-only suffix.
- * Prompt A/B is unchanged (the chat already has that project's rules).
  */
 function withEvalSuffix(prompt) {
   const base = String(prompt || "").trim();
-  if (state.taskType === TASK_TYPES.VISUAL) {
-    if (/VISUAL EXCELLENCE EVALUATION/i.test(base)) return base;
-    return formatVisualExcellencePrompt(base);
-  }
   if (state.taskType !== TASK_TYPES.SBS_EDITING) return base;
   const suffix = CHATGPT_EVAL_SUFFIX;
   if (!base) return suffix;
@@ -3268,9 +3263,11 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
     );
     const nudged = await nudgeChatgptForAnswer(gptId, {
       previousCount: reply?.messageCount || 0,
-      instruction: formatVisualExcellencePrompt(
-        "Your previous answer was a Tie. This project does not allow a tie. Step 1 always has a winner. Re-judge the SAME images already in this chat and pick Image 1 or Image 2."
-      ),
+      instruction:
+        `Your previous answer was a Tie. This project does not allow a tie. ` +
+        `Re-judge the SAME images already in this chat and pick Image 1 or Image 2.\n\n` +
+        `Winner: Image 1\nor\nWinner: Image 2\n` +
+        `Confidence: High  (or Extra High / Medium / Low / Extra Low)`,
     });
     if (nudged?.text) {
       state.lastReply = nudged.text;
@@ -3463,9 +3460,11 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
       );
     }
   }
-  setPhase("submit", "Submitting…");
+  setPhase("submit", "Clicking Submit…");
+  await showTabForPhase("submit");
   const fpBefore = extract.fingerprint;
   let submittedChoice = parsed.choice;
+  log(`Clicking #submitBtn for ${choiceLabel(parsed.choice)}…`);
   const sub = await sendToTab(annId, "ANNOTATION_SUBMIT", {
     expectedFingerprint: extract.fingerprint,
   });
@@ -3476,7 +3475,9 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
     );
   }
   if (!sub?.ok) throw new Error(sub?.reason || "submit failed");
-  log("Submitted (verified same task as ChatGPT answer)");
+  log(
+    `Submitted via ${sub.method || "submit-button"} (verified same task as ChatGPT answer)`
+  );
 
   return handleAfterSubmit({
     annId,
