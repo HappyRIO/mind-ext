@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.73";
+  const BUILD = "0.2.74";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -1718,14 +1718,17 @@
       }
       const fp = taskFingerprint();
       // Production path: task already advanced with no training alert.
-      // Never treat fingerprint change alone as "done" while training UI is
+      // Never treat fingerprint change alone as "done" while training/exam UI is
       // present — the site often preloads the next sample under the banner,
-      // which used to make the extension paste that task into ChatGPT early.
+      // which used to make the extension paste that task into ChatGPT early
+      // and mis-file history under Live.
+      const stillTrainExam = isTrainingPage() || isExamPage();
       if (
         previousFingerprint &&
         fp &&
         fp !== previousFingerprint &&
         !fb.training &&
+        !stillTrainExam &&
         fb.kind === "none" &&
         !fb.hasNextTask &&
         !document.querySelector(SELECTORS.nextTask)

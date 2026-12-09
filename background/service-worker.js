@@ -68,6 +68,8 @@ const state = {
   stopRequested: false,
   parseAttempts: 0,
   pageStatus: null,
+  /** Last known annotation batch stage for history: Training | Exam | Live */
+  batchStage: "Live",
 };
 
 try {
@@ -2230,6 +2232,7 @@ async function probeAnnotationStatus() {
 
     const status = await sendToTab(tabId, "ANNOTATION_PAGE_STATUS");
     state.pageStatus = status;
+    rememberBatchStage(status);
     if (
       status?.taskKind &&
       Object.values(TASK_TYPES).includes(status.taskKind) &&
@@ -2445,21 +2448,54 @@ async function recordTaskHistory({
   }
 }
 
-async function historyContextFromPage(annId) {
+function stageFromPageStatus(page) {
+  const phase = String(page?.phase || page?.progress?.phase || "").toLowerCase();
+  const header = String(page?.progress?.headerText || page?.title || "").toLowerCase();
+  const blob = `${phase} ${header}`;
+  if (page?.training || blob.includes("train")) return "Training";
+  if (page?.exam || blob.includes("exam")) return "Exam";
+  if (page?.progress?.useAsMaxTasks && page?.progress?.phase === "hit") return "Live";
+  return null;
+}
+
+function rememberBatchStage(page) {
+  const detected = stageFromPageStatus(page);
+  if (detected) {
+    if (detected !== state.batchStage) {
+      log(`Batch stage: ${state.batchStage} → ${detected}`);
+    }
+    state.batchStage = detected;
+  }
+  return state.batchStage || "Live";
+}
+
+async function historyContextFromPage(annId, { preferStage = null } = {}) {
   const page = await sendToTab(annId, "ANNOTATION_PAGE_STATUS", undefined, {
     retries: 1,
     timeoutMs: 5000,
     injectTimeoutMs: 5000,
   }).catch(() => null);
-  const phase = String(page?.phase || page?.progress?.phase || "").toLowerCase();
-  let stage = "Live";
-  if (page?.training || phase.includes("train")) stage = "Training";
-  else if (page?.exam || phase.includes("exam")) stage = "Exam";
+  // Prefer an explicit stage from the submit path (training feedback), then the
+  // live page, then the last known batch stage. Never invent "Live" while we
+  // already know this session is Training/Exam — that created false Live rows.
+  const fromPage = stageFromPageStatus(page);
+  if (fromPage) state.batchStage = fromPage;
+  const stage =
+    preferStage ||
+    fromPage ||
+    state.batchStage ||
+    "Live";
 
-  const p = page?.progress;
+  const p = page?.progress || state.pageStatus?.progress;
   let taskLabel = "—";
-  if (Number.isFinite(p?.current) && Number.isFinite(p?.total)) {
+  if (Number.isFinite(p?.current) && Number.isFinite(p?.total) && p.total > 0) {
     taskLabel = `${p.current}/${p.total}`;
+  } else if (
+    Number.isFinite(state.taskIndex) &&
+    Number.isFinite(state.maxTasks) &&
+    state.maxTasks > 0
+  ) {
+    taskLabel = `${Math.min(state.maxTasks, state.taskIndex + 1)}/${state.maxTasks}`;
   } else if (Number.isFinite(p?.completed)) {
     taskLabel = String(Math.max(1, Math.floor(p.completed)));
   } else if (Number.isFinite(state.taskIndex)) {
@@ -3812,7 +3848,7 @@ async function handleAfterSubmit({
   setPhase("next", "Checking training feedback / next task…");
   await showTabForPhase("next");
 
-  const feedback = await sendToTab(
+  let feedback = await sendToTab(
     annId,
     "ANNOTATION_WAIT_FEEDBACK",
     {
@@ -3833,10 +3869,18 @@ async function handleAfterSubmit({
     return { skipped: true };
   }
 
-  if (feedback?.kind === "advanced") {
+  // Fingerprint can change under a training banner / reload. If we already know
+  // this batch is Training or Exam, do not treat that as a production advance.
+  const knownTrainExam =
+    state.batchStage === "Training" ||
+    state.batchStage === "Exam" ||
+    Boolean(state.pageStatus?.training) ||
+    Boolean(state.pageStatus?.exam);
+
+  if (feedback?.kind === "advanced" && !knownTrainExam) {
     log("Task advanced without training feedback (production path)");
     {
-      const ctx = await historyContextFromPage(annId);
+      const ctx = await historyContextFromPage(annId, { preferStage: "Live" });
       const { winner, confidence } = historyWinnerConfidence(submittedChoice);
       await recordTaskHistory({
         stage: ctx.stage,
@@ -3850,15 +3894,59 @@ async function handleAfterSubmit({
     return { skipped: false, hitComplete: false };
   }
 
+  if (feedback?.kind === "advanced" && knownTrainExam) {
+    log(
+      `Fingerprint changed during ${state.batchStage} without a feedback banner — waiting for training feedback instead of recording Live`,
+      "warn"
+    );
+    const again = await sendToTab(
+      annId,
+      "ANNOTATION_WAIT_FEEDBACK",
+      {
+        previousFingerprint: feedback.fingerprint || fpBefore,
+        previousFeedbackText,
+        timeoutMs: 45000,
+        pollMs: 400,
+      },
+      { retries: 1, timeoutMs: 55000, injectTimeoutMs: 15000 }
+    ).catch(() => null);
+    if (again?.kind === "correct" || again?.kind === "wrong" || again?.hasNextTask) {
+      feedback = again;
+    } else {
+      // Still no banner — record under the known training/exam stage, not Live.
+      const ctx = await historyContextFromPage(annId, {
+        preferStage: state.batchStage,
+      });
+      const { winner, confidence } = historyWinnerConfidence(submittedChoice);
+      await recordTaskHistory({
+        stage: ctx.stage,
+        taskLabel: ctx.taskLabel,
+        winner,
+        confidence,
+        feedback: "none",
+        fingerprint: ctx.fingerprint || fpBefore,
+      });
+      return { skipped: false, hitComplete: false };
+    }
+  }
+
   const trainingLike =
     Boolean(feedback?.training) ||
+    knownTrainExam ||
     feedback?.kind === "correct" ||
     feedback?.kind === "wrong" ||
     Boolean(feedback?.hasNextTask);
 
   if (trainingLike && (feedback?.kind === "correct" || feedback?.hasNextTask)) {
     {
-      const ctx = await historyContextFromPage(annId);
+      const ctx = await historyContextFromPage(annId, {
+        preferStage:
+          feedback?.kind === "correct" || feedback?.training || knownTrainExam
+            ? state.batchStage === "Exam"
+              ? "Exam"
+              : "Training"
+            : null,
+      });
       const { winner, confidence } = historyWinnerConfidence(submittedChoice);
       await recordTaskHistory({
         stage: ctx.stage,
@@ -3912,7 +4000,9 @@ async function handleAfterSubmit({
       "warn"
     );
     {
-      const ctx = await historyContextFromPage(annId);
+      const ctx = await historyContextFromPage(annId, {
+        preferStage: state.batchStage === "Exam" ? "Exam" : "Training",
+      });
       const { winner, confidence } = historyWinnerConfidence(submittedChoice);
       await recordTaskHistory({
         stage: ctx.stage,
