@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.70";
+  const BUILD = "0.2.71";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -228,10 +228,6 @@
       document.querySelector("[data-visible-attachments]");
 
     if (dedicated) {
-      const visibleParent = dedicated.closest?.("[data-visible-attachments]") || dedicated;
-      const hasVisibleAttr =
-        dedicated.hasAttribute?.("data-visible-attachments") ||
-        visibleParent?.hasAttribute?.("data-visible-attachments");
       // Each tile has an <img> AND a remove button: take the max per kind, never the sum.
       const counts = [
         [...dedicated.querySelectorAll("img")].filter(isLikelyAttachmentImage).length,
@@ -243,7 +239,9 @@
       ];
       const best = Math.max(0, ...counts);
       if (best) return best;
-      return hasVisibleAttr ? Math.max(1, dedicated.children?.length || 0) : 0;
+      // An empty attachments tray still carries data-visible-attachments.
+      // Do not treat that shell as a leftover file.
+      return 0;
     }
 
     // Fallback when ChatGPT drops data-composer-attachments: count staged media in form.
@@ -524,6 +522,11 @@
         "ChatGPT composer not found — open chatgpt.com chat (form[data-chatgpt-composer])"
       );
     }
+    try {
+      window.focus();
+    } catch {
+      // ignore
+    }
     el.scrollIntoView({ block: "center", behavior: "instant" });
     el.focus();
     el.click();
@@ -768,8 +771,66 @@
     };
   }
 
+  function placeCaretAtEnd(composer) {
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(composer);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  function textLanded(composer, text) {
+    const current = composerText(composer);
+    const trimmed = String(text || "").trim();
+    const needle = trimmed.slice(0, 24);
+    // Long rubrics must mostly arrive. A 20-char stub used to look like success.
+    const needed = Math.min(trimmed.length, Math.max(20, Math.floor(trimmed.length * 0.6)));
+    return {
+      length: current.length,
+      ok: current.length >= needed && (!needle || current.includes(needle)),
+    };
+  }
+
+  function insertTextChunk(composer, chunk) {
+    const before = composerText(composer).length;
+    placeCaretAtEnd(composer);
+    let inserted = false;
+    try {
+      inserted = document.execCommand("insertText", false, chunk);
+    } catch {
+      inserted = false;
+    }
+    if (inserted && composerText(composer).length > before) return;
+    composer.dispatchEvent(
+      new InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        inputType: "insertText",
+        data: chunk,
+      })
+    );
+  }
+
+  function insertTextViaPaste(composer, text) {
+    placeCaretAtEnd(composer);
+    const data = new DataTransfer();
+    data.setData("text/plain", text);
+    const event = new ClipboardEvent("paste", {
+      bubbles: true,
+      cancelable: true,
+    });
+    try {
+      Object.defineProperty(event, "clipboardData", { value: data });
+    } catch {
+      // constructed ClipboardEvent may already expose a null clipboardData
+    }
+    composer.dispatchEvent(event);
+  }
+
   async function insertText(text) {
     const composer = await focusComposer();
+    const needed = Math.min(20, String(text || "").trim().length);
 
     if (composer.tagName === "TEXTAREA" || composer.tagName === "INPUT") {
       const proto =
@@ -787,46 +848,43 @@
       );
       composer.dispatchEvent(new Event("change", { bubbles: true }));
       const current = composerText(composer);
-      return { ok: current.length > 0 || Boolean(text), length: current.length };
+      return { ok: current.length >= needed, length: current.length };
     }
 
-    // ProseMirror: select all + insertText
+    // One execCommand("insertText") drops long prompts (the Visual Excellence
+    // rubric). Replace the composer text, then insert in small chunks.
     composer.focus();
     const sel = window.getSelection();
     const range = document.createRange();
     range.selectNodeContents(composer);
     sel.removeAllRanges();
     sel.addRange(range);
-
-    let inserted = false;
     try {
-      inserted = document.execCommand("insertText", false, text);
+      document.execCommand("delete", false);
     } catch {
-      inserted = false;
+      // ignore
     }
 
-    if (!inserted) {
-      // InputEvent path
-      composer.dispatchEvent(
-        new InputEvent("beforeinput", {
-          bubbles: true,
-          cancelable: true,
-          inputType: "insertText",
-          data: text,
-        })
-      );
-      composer.dispatchEvent(
-        new InputEvent("input", {
-          bubbles: true,
-          inputType: "insertText",
-          data: text,
-        })
-      );
+    const chunkSize = 700;
+    for (let i = 0; i < text.length; i += chunkSize) {
+      insertTextChunk(composer, text.slice(i, i + chunkSize));
     }
 
-    await sleep(200);
-    const current = composerText(composer);
-    return { ok: current.length > 0 || Boolean(text), length: current.length };
+    await sleep(180);
+    let landed = textLanded(composer, text);
+    if (!landed.ok) {
+      insertTextViaPaste(composer, text);
+      await sleep(220);
+      landed = textLanded(composer, text);
+    }
+    return { ok: landed.ok, length: landed.length };
+  }
+
+  function isVisibleControl(el) {
+    if (!(el instanceof HTMLElement)) return false;
+    if (el.offsetParent !== null) return true;
+    const style = getComputedStyle(el);
+    return style.display !== "none" && style.visibility !== "hidden";
   }
 
   function findAttachmentRemoveButtons() {
@@ -837,13 +895,34 @@
       form.querySelector?.("[data-visible-attachments]") ||
       document.querySelector("[data-visible-attachments]");
     const scope = dedicated || form;
-    return [...scope.querySelectorAll("button")].filter((b) => {
-      const label = `${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`.trim();
-      if (!/remove|delete|dismiss/i.test(label)) return false;
-      // Avoid killing unrelated composer controls.
-      if (/stop|dictat|microphone|voice|send|share/i.test(label)) return false;
-      return b.offsetParent !== null || getComputedStyle(b).display !== "none";
-    });
+    const seen = new Set();
+    const buttons = [];
+    const push = (el) => {
+      if (!el || seen.has(el) || !isVisibleControl(el)) return;
+      const label = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("data-testid") || ""} ${el.textContent || ""}`;
+      if (/stop|dictat|microphone|voice|send|share|attach|files and more/i.test(label)) return;
+      seen.add(el);
+      buttons.push(el);
+    };
+
+    for (const b of scope.querySelectorAll("button, [role='button'], [data-testid*='remove' i]")) {
+      const label = `${b.getAttribute("aria-label") || ""} ${b.getAttribute("data-testid") || ""} ${b.textContent || ""}`;
+      if (/remove|delete|dismiss/i.test(label)) push(b);
+    }
+
+    // ZIP tiles often have an unlabeled X inside the chip whose text is "task.zip".
+    const chipRoots = [];
+    if (dedicated) chipRoots.push(dedicated);
+    if (form && form !== document) chipRoots.push(form);
+    for (const root of chipRoots) {
+      for (const el of root.querySelectorAll("div, li, span")) {
+        const text = (el.innerText || "").replace(/\s+/g, " ").trim();
+        if (!/\.zip\b/i.test(text) || text.length > 120) continue;
+        const controls = [...el.querySelectorAll("button, [role='button']")];
+        if (controls.length) push(controls[controls.length - 1]);
+      }
+    }
+    return buttons;
   }
 
   async function clearAttachments() {
@@ -852,8 +931,13 @@
     while (attachmentCount() > 0 && Date.now() - start < 12000) {
       const buttons = findAttachmentRemoveButtons();
       if (!buttons.length) break;
+      const button = buttons[0];
       try {
-        buttons[0].click();
+        button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+        button.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+        button.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+        button.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+        button.click();
         clicks += 1;
       } catch {
         break;
@@ -1635,13 +1719,17 @@
           if (!prompt) return { ok: false, reason: "missing prompt text" };
           const textResult = await insertText(prompt);
           if (!textResult.ok) {
-            return { ok: false, reason: "failed to insert prompt text" };
-          }
-          const snap = composerSnapshot();
-          if (snap.textLength < Math.min(20, prompt.trim().length)) {
             return {
               ok: false,
-              reason: "prompt text not visible in composer after insert",
+              reason: `prompt text not visible in composer after insert (${textResult.length || 0}/${prompt.length} chars)`,
+              textLength: textResult.length || 0,
+            };
+          }
+          const snap = composerSnapshot();
+          if (!textLanded(findComposer(), prompt).ok) {
+            return {
+              ok: false,
+              reason: `prompt text not visible in composer after insert (${snap.textLength}/${prompt.length} chars)`,
               ...snap,
             };
           }

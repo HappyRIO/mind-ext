@@ -1490,10 +1490,19 @@ async function pastePromptAndZip(gptId, prompt, zipFile) {
     { retries: 2, timeoutMs: 60000, injectTimeoutMs: 15000 }
   );
   if (!textResult?.ok) {
+    // The zip is already in the composer. Clear it so the next Start is not
+    // blocked by a leftover task.zip.
+    await sendToTab(gptId, "CHATGPT_CLEAR_COMPOSER", undefined, {
+      retries: 1,
+      timeoutMs: 20000,
+      injectTimeoutMs: 10000,
+    }).catch(() => null);
     return {
       ok: false,
       reason: textResult?.reason || "failed to insert zip prompt text",
       attachmentCount,
+      textLength: textResult?.textLength,
+      promptChars: body.length,
       expected: 1,
       method: "zip",
     };
