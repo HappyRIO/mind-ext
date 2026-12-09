@@ -43,9 +43,13 @@ import {
   STORAGE_HISTORY,
   HISTORY_MAX_ENTRIES,
   makeHistoryEntry,
+  upsertHistoryEntry,
+  updateHistoryEntryById,
   groupHistoryByStage,
   buildStageCsv,
   stageCsvFilename,
+  formatTaskLabel,
+  normalizePrompt,
 } from "../shared/history.js";
 
 const state = {
@@ -2404,8 +2408,8 @@ async function exportHistoryGroups(entries, { onlyDate = null, onlyStage = null 
 }
 
 /**
- * Append one graded/advanced task row and rewrite that day's stage CSV
- * under Downloads/mindrift-history/.
+ * Upsert one graded/advanced task row (retries update the same task) and
+ * rewrite that day's stage CSV under Downloads/mindrift-history/.
  */
 async function recordTaskHistory({
   stage,
@@ -2414,6 +2418,7 @@ async function recordTaskHistory({
   confidence,
   feedback,
   fingerprint,
+  prompt,
 } = {}) {
   try {
     const entry = makeHistoryEntry({
@@ -2423,17 +2428,20 @@ async function recordTaskHistory({
       confidence,
       feedback,
       fingerprint,
+      prompt,
     });
-    const entries = await loadHistoryEntries();
-    entries.push(entry);
+    const existing = await loadHistoryEntries();
+    const { entries, entry: saved, updated } = upsertHistoryEntry(existing, entry);
     await saveHistoryEntries(entries);
     const group = groupHistoryByStage(entries).find(
-      (g) => g.date === entry.date && g.stage === entry.stage
+      (g) => g.date === saved.date && g.stage === saved.stage
     );
     if (group) {
       const written = await writeStageCsvFile(group);
       if (written.ok) {
-        log(`History → ${written.filename} (${entry.feedback} ${entry.winner})`);
+        log(
+          `History ${updated ? "updated" : "added"} → ${written.filename} (${saved.feedback} ${saved.winner} · ${saved.taskLabel})`
+        );
       } else {
         log(`History file write failed: ${written.reason}`, "warn");
       }
@@ -2441,11 +2449,39 @@ async function recordTaskHistory({
     chrome.runtime
       .sendMessage({ type: MSG.STATE_CHANGED, state: publicState() })
       .catch(() => {});
-    return { ok: true, entry };
+    return { ok: true, entry: saved, updated };
   } catch (err) {
     log(`History record failed: ${err?.message || err}`, "warn");
     return { ok: false, reason: String(err?.message || err) };
   }
+}
+
+async function rewriteHistoryGroupCsv(entries, date, stage) {
+  const group = groupHistoryByStage(entries).find(
+    (g) => g.date === date && g.stage === stage
+  );
+  if (!group) return null;
+  return writeStageCsvFile(group);
+}
+
+async function clearHistoryEntries({ date = null, stage = null } = {}) {
+  const entries = await loadHistoryEntries();
+  if (!date && !stage) {
+    await saveHistoryEntries([]);
+    return { ok: true, removed: entries.length, entries: [] };
+  }
+  const kept = entries.filter((e) => {
+    if (date && e.date === date && (!stage || e.stage === stage)) return false;
+    if (!date && stage && e.stage === stage) return false;
+    return true;
+  });
+  await saveHistoryEntries(kept);
+  return {
+    ok: true,
+    removed: entries.length - kept.length,
+    entries: kept,
+    groups: groupHistoryByStage(kept),
+  };
 }
 
 function stageFromPageStatus(page) {
@@ -2487,25 +2523,20 @@ async function historyContextFromPage(annId, { preferStage = null } = {}) {
     "Live";
 
   const p = page?.progress || state.pageStatus?.progress;
-  let taskLabel = "—";
-  if (Number.isFinite(p?.current) && Number.isFinite(p?.total) && p.total > 0) {
-    taskLabel = `${p.current}/${p.total}`;
-  } else if (
-    Number.isFinite(state.taskIndex) &&
-    Number.isFinite(state.maxTasks) &&
-    state.maxTasks > 0
-  ) {
-    taskLabel = `${Math.min(state.maxTasks, state.taskIndex + 1)}/${state.maxTasks}`;
-  } else if (Number.isFinite(p?.completed)) {
-    taskLabel = String(Math.max(1, Math.floor(p.completed)));
-  } else if (Number.isFinite(state.taskIndex)) {
-    taskLabel = String(state.taskIndex + 1);
-  }
+  const taskLabel = formatTaskLabel(p, {
+    taskIndex: state.taskIndex,
+    maxTasks: state.maxTasks,
+  });
+  const prompt = normalizePrompt(
+    state.lastExtract?.prompt || page?.prompt || page?.promptPreview || ""
+  );
 
   return {
     stage,
     taskLabel,
     fingerprint: page?.fingerprint || "",
+    prompt,
+    progress: p || null,
     page,
   };
 }
@@ -2805,6 +2836,18 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
       pendingFb.fingerprint ||
       (await sendToTab(annId, "ANNOTATION_FINGERPRINT").catch(() => null))?.fingerprint ||
       `feedback-${Date.now()}`;
+    const historySnap = await historyContextFromPage(annId, {
+      preferStage:
+        state.batchStage === "Exam"
+          ? "Exam"
+          : state.batchStage === "Training"
+            ? "Training"
+            : null,
+    });
+    historySnap.fingerprint = fpNow || historySnap.fingerprint;
+    historySnap.prompt = normalizePrompt(
+      state.lastExtract?.prompt || historySnap.prompt || ""
+    );
     return handleAfterSubmit({
       annId,
       gptId,
@@ -2812,6 +2855,7 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
       submittedChoice: state.lastParse?.choice || "A",
       retryDepth: 0,
       previousFeedbackText: null,
+      historySnap,
     });
   }
 
@@ -3500,6 +3544,14 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
   await showTabForPhase("submit");
   const fpBefore = extract.fingerprint;
   let submittedChoice = parsed.choice;
+  // Snapshot identity before the page advances — otherwise history repeats the
+  // next task's number / loses Training stage detail.
+  const historySnap = await historyContextFromPage(annId, {
+    preferStage: state.batchStage === "Exam" ? "Exam" : state.batchStage === "Training" ? "Training" : null,
+  });
+  historySnap.fingerprint = fpBefore || historySnap.fingerprint;
+  historySnap.prompt =
+    normalizePrompt(state.lastExtract?.prompt || historySnap.prompt || "");
   log(`Clicking #submitBtn for ${choiceLabel(parsed.choice)}…`);
   const sub = await sendToTab(annId, "ANNOTATION_SUBMIT", {
     expectedFingerprint: extract.fingerprint,
@@ -3521,6 +3573,7 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
     fpBefore,
     submittedChoice,
     retryDepth: 0,
+    historySnap,
   });
 }
 
@@ -3836,6 +3889,27 @@ async function pasteFeedbackToChatgpt(gptId, feedbackText, { waitReply = true } 
  * - Training wrong → paste feedback, pick the other image, resubmit
  * - Otherwise → wait for next task fingerprint (production HIT)
  */
+async function resolveHistoryFields(annId, historySnap, fpBefore, preferStage = null) {
+  const snapPrompt = normalizePrompt(historySnap?.prompt || "");
+  if (historySnap?.taskLabel && historySnap.taskLabel !== "—") {
+    return {
+      stage: preferStage || historySnap.stage || state.batchStage || "Live",
+      taskLabel: historySnap.taskLabel,
+      fingerprint: historySnap.fingerprint || fpBefore || "",
+      prompt: snapPrompt || normalizePrompt(state.lastExtract?.prompt || ""),
+    };
+  }
+  const ctx = await historyContextFromPage(annId, { preferStage });
+  return {
+    stage: preferStage || ctx.stage,
+    taskLabel: ctx.taskLabel,
+    fingerprint: historySnap?.fingerprint || fpBefore || ctx.fingerprint || "",
+    prompt:
+      snapPrompt ||
+      normalizePrompt(ctx.prompt || state.lastExtract?.prompt || ""),
+  };
+}
+
 async function handleAfterSubmit({
   annId,
   gptId,
@@ -3843,6 +3917,7 @@ async function handleAfterSubmit({
   submittedChoice,
   retryDepth = 0,
   previousFeedbackText = null,
+  historySnap = null,
 }) {
   assertRunning();
   setPhase("next", "Checking training feedback / next task…");
@@ -3880,15 +3955,13 @@ async function handleAfterSubmit({
   if (feedback?.kind === "advanced" && !knownTrainExam) {
     log("Task advanced without training feedback (production path)");
     {
-      const ctx = await historyContextFromPage(annId, { preferStage: "Live" });
+      const fields = await resolveHistoryFields(annId, historySnap, fpBefore, "Live");
       const { winner, confidence } = historyWinnerConfidence(submittedChoice);
       await recordTaskHistory({
-        stage: ctx.stage,
-        taskLabel: ctx.taskLabel,
+        ...fields,
         winner,
         confidence,
         feedback: "none",
-        fingerprint: ctx.fingerprint || fpBefore,
       });
     }
     return { skipped: false, hitComplete: false };
@@ -3914,17 +3987,18 @@ async function handleAfterSubmit({
       feedback = again;
     } else {
       // Still no banner — record under the known training/exam stage, not Live.
-      const ctx = await historyContextFromPage(annId, {
-        preferStage: state.batchStage,
-      });
+      const fields = await resolveHistoryFields(
+        annId,
+        historySnap,
+        fpBefore,
+        state.batchStage
+      );
       const { winner, confidence } = historyWinnerConfidence(submittedChoice);
       await recordTaskHistory({
-        stage: ctx.stage,
-        taskLabel: ctx.taskLabel,
+        ...fields,
         winner,
         confidence,
         feedback: "none",
-        fingerprint: ctx.fingerprint || fpBefore,
       });
       return { skipped: false, hitComplete: false };
     }
@@ -3939,22 +4013,19 @@ async function handleAfterSubmit({
 
   if (trainingLike && (feedback?.kind === "correct" || feedback?.hasNextTask)) {
     {
-      const ctx = await historyContextFromPage(annId, {
-        preferStage:
-          feedback?.kind === "correct" || feedback?.training || knownTrainExam
-            ? state.batchStage === "Exam"
-              ? "Exam"
-              : "Training"
-            : null,
-      });
+      const prefer =
+        feedback?.kind === "correct" || feedback?.training || knownTrainExam
+          ? state.batchStage === "Exam"
+            ? "Exam"
+            : "Training"
+          : null;
+      const fields = await resolveHistoryFields(annId, historySnap, fpBefore, prefer);
       const { winner, confidence } = historyWinnerConfidence(submittedChoice);
       await recordTaskHistory({
-        stage: ctx.stage,
-        taskLabel: ctx.taskLabel,
+        ...fields,
         winner,
         confidence,
         feedback: feedback?.kind === "correct" || feedback?.training ? "pass" : "none",
-        fingerprint: ctx.fingerprint || fpBefore,
       });
     }
     if (feedback.text) {
@@ -4000,17 +4071,18 @@ async function handleAfterSubmit({
       "warn"
     );
     {
-      const ctx = await historyContextFromPage(annId, {
-        preferStage: state.batchStage === "Exam" ? "Exam" : "Training",
-      });
+      const fields = await resolveHistoryFields(
+        annId,
+        historySnap,
+        fpBefore,
+        state.batchStage === "Exam" ? "Exam" : "Training"
+      );
       const { winner, confidence } = historyWinnerConfidence(submittedChoice);
       await recordTaskHistory({
-        stage: ctx.stage,
-        taskLabel: ctx.taskLabel,
+        ...fields,
         winner,
         confidence,
         feedback: "fail",
-        fingerprint: ctx.fingerprint || fpBefore,
       });
     }
     if (feedback.text) {
@@ -4098,6 +4170,7 @@ async function handleAfterSubmit({
       submittedChoice: nextChoice,
       retryDepth: retryDepth + 1,
       previousFeedbackText: feedback.text || null,
+      historySnap,
     });
   }
 
@@ -4117,6 +4190,7 @@ async function handleAfterSubmit({
         fpBefore,
         submittedChoice,
         retryDepth,
+        historySnap,
       });
     }
     try {
@@ -4305,8 +4379,79 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         };
       }
       case MSG.CLEAR_HISTORY: {
-        await chrome.storage.local.set({ [STORAGE_HISTORY]: [] });
-        return { ok: true, entries: [], groups: [] };
+        const cleared = await clearHistoryEntries({
+          date: payload?.date || null,
+          stage: payload?.stage || null,
+        });
+        log(
+          cleared.removed
+            ? `History cleared (${cleared.removed} row(s))`
+            : "History already empty"
+        );
+        return {
+          ok: true,
+          removed: cleared.removed,
+          entries: cleared.entries || [],
+          groups: groupHistoryByStage(cleared.entries || []),
+        };
+      }
+      case MSG.DELETE_HISTORY_GROUP: {
+        const date = payload?.date || null;
+        const stage = payload?.stage || null;
+        if (!date || !stage) {
+          return { ok: false, reason: "date and stage required" };
+        }
+        const cleared = await clearHistoryEntries({ date, stage });
+        log(`History group cleared: ${date} · ${stage} (${cleared.removed})`);
+        return {
+          ok: true,
+          removed: cleared.removed,
+          entries: cleared.entries || [],
+          groups: groupHistoryByStage(cleared.entries || []),
+        };
+      }
+      case MSG.DELETE_HISTORY_ENTRY: {
+        const id = String(payload?.id || "");
+        const entries = await loadHistoryEntries();
+        const next = entries.filter((e) => e.id !== id);
+        await saveHistoryEntries(next);
+        return {
+          ok: true,
+          removed: entries.length - next.length,
+          entries: next,
+          groups: groupHistoryByStage(next),
+        };
+      }
+      case MSG.UPDATE_HISTORY_ENTRY: {
+        const id = String(payload?.id || "");
+        if (!id) return { ok: false, reason: "id required" };
+        const entries = await loadHistoryEntries();
+        const before = entries.find((e) => e.id === id) || null;
+        const { entries: next, entry, updated } = updateHistoryEntryById(
+          entries,
+          id,
+          payload?.patch || payload || {}
+        );
+        if (!updated || !entry) {
+          return { ok: false, reason: "entry not found", entries, groups: groupHistoryByStage(entries) };
+        }
+        await saveHistoryEntries(next);
+        await rewriteHistoryGroupCsv(next, entry.date, entry.stage).catch(() => null);
+        if (
+          before &&
+          (before.date !== entry.date || before.stage !== entry.stage)
+        ) {
+          await rewriteHistoryGroupCsv(next, before.date, before.stage).catch(
+            () => null
+          );
+        }
+        log(`History row edited: ${entry.taskLabel} · ${entry.feedback}`);
+        return {
+          ok: true,
+          entry,
+          entries: next,
+          groups: groupHistoryByStage(next),
+        };
       }
       case MSG.EXPORT_HISTORY: {
         const entries = await loadHistoryEntries();

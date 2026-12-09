@@ -14,7 +14,8 @@
       </div>
       <div class="top-actions">
         <button id="btnExport" type="button" class="ghost">Re-export CSVs</button>
-        <button id="btnClear" type="button" class="danger">Clear</button>
+        <button id="btnClearFiltered" type="button" class="danger ghost">Clear filtered</button>
+        <button id="btnClear" type="button" class="danger">Clear all</button>
         <button id="btnRefresh" type="button" class="primary">Refresh</button>
       </div>
     </header>
@@ -39,6 +40,49 @@
 
     <main id="groups" class="groups"></main>
     <p id="empty" class="empty hidden">No history yet. Completed tasks will appear here and as CSV files.</p>
+
+    <dialog id="editDialog" class="edit-dialog">
+      <form method="dialog" id="editForm" class="edit-form">
+        <h2>Edit history row</h2>
+        <input type="hidden" id="editId" />
+        <label>
+          Task
+          <input id="editTaskLabel" type="text" required />
+        </label>
+        <label>
+          Winner
+          <input id="editWinner" type="text" />
+        </label>
+        <label>
+          Confidence
+          <input id="editConfidence" type="text" />
+        </label>
+        <label>
+          Feedback
+          <select id="editFeedback">
+            <option value="—">—</option>
+            <option value="✅">✅</option>
+            <option value="❌">❌</option>
+          </select>
+        </label>
+        <label>
+          Stage
+          <select id="editStage">
+            <option value="Training">Training</option>
+            <option value="Exam">Exam</option>
+            <option value="Live">Live</option>
+          </select>
+        </label>
+        <label>
+          Prompt
+          <textarea id="editPrompt" rows="6" spellcheck="false"></textarea>
+        </label>
+        <div class="edit-actions">
+          <button type="submit" value="cancel" class="ghost">Cancel</button>
+          <button type="submit" value="save" class="primary" id="btnSaveEdit">Save</button>
+        </div>
+      </form>
+    </dialog>
 
     <script type="module" src="history.js"></script>
   </body>

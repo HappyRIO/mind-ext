@@ -1830,6 +1830,7 @@
       imagesPresent: Boolean(imgA && imgB),
       imagesLoaded: Boolean(imgReady(imgA) && imgReady(imgB)),
       referenceCount: collectReferenceImageUrls().length,
+      prompt: annotation ? textOf(getPromptElement()) : "",
       promptPreview: annotation ? textOf(getPromptElement()).slice(0, 160) : "",
       stageModal: Boolean(stageModal),
       stageModalKind: stageModal?.kind || null,
