@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.69";
+  const BUILD = "0.2.70";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -59,11 +59,24 @@
     return Boolean(form.querySelector('button[type="submit"], input[type="submit"]'));
   }
 
+  function isVisualTaskDom() {
+    // task-1-style: .task-root holds the prompt and the two generated panels.
+    const root = document.querySelector(".task-root");
+    if (!root) return false;
+    return Boolean(
+      root.querySelector("#prompt-display") &&
+        root.querySelector("#img-1") &&
+        root.querySelector("#img-2") &&
+        root.querySelector('input[name="selected_image"][value="image_1"]') &&
+        root.querySelector('input[name="selected_image"][value="image_2"]')
+    );
+  }
+
   function detectTaskKind() {
     const project = projectTaskKind();
-    // Visual Excellence shares the Generated image 1/2 panels with Prompt A/B.
-    // The project id / title decides the rubric; do not let the shared DOM win.
-    if (project === TASK_KINDS.VISUAL) return TASK_KINDS.VISUAL;
+    // Visual Excellence uses .task-root (prompt-text + image_1/image_2 radios).
+    // Do not treat that DOM as Prompt A/B.
+    if (project === TASK_KINDS.VISUAL || isVisualTaskDom()) return TASK_KINDS.VISUAL;
     // Prefer the more specific SBS workbench when present.
     if (
       document.querySelector(SELECTORS.sbsRoot) &&
@@ -143,6 +156,33 @@
     });
   }
 
+  function visualChoiceValue(which) {
+    return which === "B" ? "image_2" : "image_1";
+  }
+
+  function visualRadio(which) {
+    const value = visualChoiceValue(which);
+    return (
+      document.querySelector(`.task-root input[name="selected_image"][value="${value}"]`) ||
+      document.querySelector(`#labelForm input[name="selected_image"][value="${value}"]`)
+    );
+  }
+
+  function visualPanel(which) {
+    const radio = visualRadio(which);
+    return (
+      radio?.closest(".image-panel") ||
+      document.querySelector(which === "B" ? "#panel-2" : "#panel-1")
+    );
+  }
+
+  function visualImage(which) {
+    const panel = visualPanel(which);
+    const img = panel?.querySelector("img:not(#lb-img)");
+    if (img) return img;
+    return document.querySelector(which === "B" ? ".task-root #img-2, #img-2" : ".task-root #img-1, #img-1");
+  }
+
   function generatedImageByLabel(n) {
     const id = n === 1 ? SELECTORS.img1 : SELECTORS.img2;
     const byId = document.querySelector(id);
@@ -155,6 +195,9 @@
 
   function getGeneratedImageElements() {
     const kind = detectTaskKind();
+    if (kind === TASK_KINDS.VISUAL) {
+      return { imgA: visualImage("A"), imgB: visualImage("B") };
+    }
     if (kind === TASK_KINDS.SBS) {
       const gen0 = document.querySelector(`${SELECTORS.genView} [data-view="gen0"] img.gimg`);
       const gen1 = document.querySelector(`${SELECTORS.genView} [data-view="gen1"] img.gimg`);
@@ -190,9 +233,16 @@
   function getPromptElement() {
     const kind = detectTaskKind();
     if (kind === TASK_KINDS.SBS) return document.querySelector(SELECTORS.promptText);
+    if (kind === TASK_KINDS.VISUAL) {
+      return (
+        document.querySelector(".task-root .prompt-text") ||
+        document.querySelector(".task-root #prompt-display") ||
+        document.querySelector("#prompt-display") ||
+        findVisualPromptElement()
+      );
+    }
     const primary = document.querySelector(SELECTORS.prompt);
     if (textOf(primary)) return primary;
-    if (kind === TASK_KINDS.VISUAL) return findVisualPromptElement() || primary;
     return primary;
   }
 
@@ -827,6 +877,48 @@
     };
   }
 
+  function clickVisualPanel(which) {
+    // Form posts selected_image=image_1|image_2. image_1 is Generated image 1.
+    const radio = visualRadio(which);
+    const panel = visualPanel(which);
+    if (!radio) {
+      return {
+        ok: false,
+        selected: false,
+        choice: which,
+        taskKind: TASK_KINDS.VISUAL,
+        reason: `radio ${visualChoiceValue(which)} not found`,
+      };
+    }
+
+    const otherRadio = visualRadio(which === "A" ? "B" : "A");
+    const otherPanel = visualPanel(which === "A" ? "B" : "A");
+    if (!radio.checked) {
+      const header = panel?.querySelector(".panel-header") || radio;
+      pointerClick(radio);
+      if (!radio.checked) pointerClick(header);
+      radio.checked = true;
+      radio.dispatchEvent(new Event("input", { bubbles: true }));
+      radio.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    if (otherRadio?.checked) otherRadio.checked = false;
+    panel?.classList.add("selected");
+    otherPanel?.classList.remove("selected");
+
+    const label = textOf(panel?.querySelector(".panel-header")) || (which === "B" ? "Generated image 2" : "Generated image 1");
+    const selected = Boolean(radio.checked) && !otherRadio?.checked;
+    return {
+      ok: selected,
+      selected,
+      choice: which,
+      taskKind: TASK_KINDS.VISUAL,
+      label,
+      radioValue: radio.value || null,
+      method: "selected-image-radio",
+      reason: selected ? undefined : "failed to check selected_image radio",
+    };
+  }
+
   async function clickPanel(which, expectedFingerprint) {
     const match = matchExpectedTask(expectedFingerprint);
     if (!match.ok) {
@@ -841,6 +933,9 @@
     }
     const choice = which === "B" ? "B" : "A";
     const kind = detectTaskKind();
+    if (kind === TASK_KINDS.VISUAL) {
+      return { ...clickVisualPanel(choice), fingerprint: match.fingerprint };
+    }
     if (kind === TASK_KINDS.SBS) {
       // Must await — spreading the Promise dropped ok/selected and always failed select.
       const picked = await clickSbsPick(choice);
@@ -1253,6 +1348,17 @@
       };
     };
 
+    // Completed count and "Training stage 1/12 — task 1 of 1" sit in sibling header nodes.
+    const stageFromSnippets = (list, primary) => {
+      const primaryInfo = stageInfo(primary);
+      if (primaryInfo.stageKind) return primaryInfo;
+      for (const snippet of list) {
+        const info = stageInfo(snippet);
+        if (info.stageKind) return info;
+      }
+      return primaryInfo;
+    };
+
     // Paid HIT: "Tasks Completed in this HIT: 1/20"
     for (const t of snippets) {
       const m = t.match(/Tasks\s+Completed\s+in\s+this\s+HIT:\s*(\d+)\s*\/\s*(\d+)/i);
@@ -1282,7 +1388,7 @@
         const completed = Number(m[1]);
         const total = Number(m[2]);
         const phase = m[3].toLowerCase() === "exam" ? "exam" : "training";
-        const extra = stageInfo(t);
+        const extra = stageFromSnippets(snippets, t);
         return {
           current: Math.min(total, completed + 1),
           total,
@@ -1304,7 +1410,7 @@
       if (m) {
         const completed = Number(m[1]);
         const total = Number(m[2]);
-        const extra = stageInfo(t);
+        const extra = stageFromSnippets(snippets, t);
         const phase =
           extra.stageKind ||
           (/exam/i.test(t) ? "exam" : /train/i.test(t) ? "training" : "batch");

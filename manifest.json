@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Mindrift Annotation Assistant",
-  "version": "0.2.69",
+  "version": "0.2.70",
   "description": "Automates annotation image-choice workflows (Prompt A/B, SBS response, Visual Excellence) via ChatGPT tab.",
   "action": {
     "default_title": "Mindrift Annotation Assistant",
