@@ -14,6 +14,7 @@ Switch in the side panel (also auto-detected from the open annotation page):
 
 - **Prompt A/B** (`sr_metareranker…`): classic panels `#img-1` / `#img-2` + `selected_image` radios.
 - **SBS response** (`sbs_editing_v3`): workbench with reference thumbs + **Image 1 is better** / **Image 2 is better** (`#pick0` / `#pick1`).
+- **Visual Excellence** (`sbs_general_pr_metareranker…`): same Generated image 1/2 panels. Beauty and defects are decided before the prompt; the prompt can only confirm or overturn that winner. No tie. ChatGPT receives that rubric with each task. An instructions gate (“I have read the instructions…”) is accepted automatically.
 
 ## Image input
 

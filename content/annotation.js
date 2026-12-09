@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.68";
+  const BUILD = "0.2.69";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -9,6 +9,7 @@
   const TASK_KINDS = {
     METARERANKER: "metareranker",
     SBS: "sbs_editing",
+    VISUAL: "visual_excellence",
   };
 
   const SELECTORS = {
@@ -38,7 +39,31 @@
     nextTask: "#nextTaskBtn",
   };
 
+  function projectTaskKind() {
+    const url = location.href || "";
+    const title = `${document.title || ""} ${textOf(document.querySelector(".navbar-brand"))}`;
+    if (
+      /projectId=sbs_general_pr_metareranker/i.test(url) ||
+      /visual excellence/i.test(title)
+    ) {
+      return TASK_KINDS.VISUAL;
+    }
+    if (/projectId=sbs_editing/i.test(url)) return TASK_KINDS.SBS;
+    if (/projectId=sr_metareranker/i.test(url)) return TASK_KINDS.METARERANKER;
+    return null;
+  }
+
+  function isInstructionGate() {
+    const form = document.querySelector('form[action*="accept_instruction"]');
+    if (!form) return false;
+    return Boolean(form.querySelector('button[type="submit"], input[type="submit"]'));
+  }
+
   function detectTaskKind() {
+    const project = projectTaskKind();
+    // Visual Excellence shares the Generated image 1/2 panels with Prompt A/B.
+    // The project id / title decides the rubric; do not let the shared DOM win.
+    if (project === TASK_KINDS.VISUAL) return TASK_KINDS.VISUAL;
     // Prefer the more specific SBS workbench when present.
     if (
       document.querySelector(SELECTORS.sbsRoot) &&
@@ -59,10 +84,11 @@
     if (document.querySelector(SELECTORS.form) && document.querySelector(SELECTORS.img1)) {
       return TASK_KINDS.METARERANKER;
     }
-    return null;
+    return project;
   }
 
   function isAnnotationPage() {
+    if (isInstructionGate()) return true;
     const kind = detectTaskKind();
     if (kind === TASK_KINDS.SBS) {
       if (
@@ -72,13 +98,10 @@
         return true;
       }
     }
-    if (kind === TASK_KINDS.METARERANKER) {
-      if (
-        document.querySelector(SELECTORS.prompt) &&
-        document.querySelector(SELECTORS.img1) &&
-        document.querySelector(SELECTORS.img2) &&
-        document.querySelector(SELECTORS.submit)
-      ) {
+    if (kind === TASK_KINDS.METARERANKER || kind === TASK_KINDS.VISUAL) {
+      const promptReady = Boolean(textOf(getPromptElement()));
+      const { imgA, imgB } = getGeneratedImageElements();
+      if (promptReady && imgA && imgB && document.querySelector(SELECTORS.submit)) {
         return true;
       }
     }
@@ -120,6 +143,16 @@
     });
   }
 
+  function generatedImageByLabel(n) {
+    const id = n === 1 ? SELECTORS.img1 : SELECTORS.img2;
+    const byId = document.querySelector(id);
+    if (byId) return byId;
+    const alt = document.querySelector(`img[alt="Generated image ${n}"]`);
+    if (alt) return alt;
+    const panel = panelFor(n === 1 ? "A" : "B");
+    return panel?.querySelector("img") || null;
+  }
+
   function getGeneratedImageElements() {
     const kind = detectTaskKind();
     if (kind === TASK_KINDS.SBS) {
@@ -133,15 +166,48 @@
       return { imgA: gen0, imgB: gen1 };
     }
     return {
-      imgA: document.querySelector(SELECTORS.img1),
-      imgB: document.querySelector(SELECTORS.img2),
+      imgA: generatedImageByLabel(1),
+      imgB: generatedImageByLabel(2),
     };
+  }
+
+  function findVisualPromptElement() {
+    let best = null;
+    let bestLen = Infinity;
+    for (const el of document.querySelectorAll("div, p, section, pre")) {
+      const t = textOf(el);
+      if (!/TRANSLATION\s*:/i.test(t) || !/ORIGINAL\s*:/i.test(t)) continue;
+      if (t.length < 20 || t.length > 8000) continue;
+      if (el.querySelector("#img-1, #img-2, img")) continue;
+      if (t.length < bestLen) {
+        best = el;
+        bestLen = t.length;
+      }
+    }
+    return best;
   }
 
   function getPromptElement() {
     const kind = detectTaskKind();
     if (kind === TASK_KINDS.SBS) return document.querySelector(SELECTORS.promptText);
-    return document.querySelector(SELECTORS.prompt);
+    const primary = document.querySelector(SELECTORS.prompt);
+    if (textOf(primary)) return primary;
+    if (kind === TASK_KINDS.VISUAL) return findVisualPromptElement() || primary;
+    return primary;
+  }
+
+  function collectHintNotes() {
+    const root = document.querySelector(SELECTORS.hintsList);
+    if (!root) return [];
+    return [...root.querySelectorAll(".hint-card")]
+      .map((card) => {
+        const query = textOf(card.querySelector(".hint-query"));
+        const clone = card.cloneNode(true);
+        clone.querySelectorAll("img, button").forEach((el) => el.remove());
+        const rest = textOf(clone).replace(query, "").replace(/\s+/g, " ").trim();
+        return [query, rest].filter(Boolean).join(" — ");
+      })
+      .filter(Boolean);
   }
 
   function collectReferenceImageUrls() {
@@ -501,7 +567,15 @@
     }
 
     const kind = detectTaskKind();
-    const prompt = textOf(getPromptElement());
+    let prompt = textOf(getPromptElement());
+    if (kind === TASK_KINDS.VISUAL) {
+      const notes = collectHintNotes();
+      if (notes.length) {
+        prompt +=
+          "\n\nContextual hints (guides only, not absolute truth):\n" +
+          notes.map((note) => `- ${note}`).join("\n");
+      }
+    }
     if (!prompt) return { ok: false, reason: "prompt empty" };
 
     const { imgA, imgB } = getGeneratedImageElements();
@@ -527,13 +601,24 @@
     };
   }
 
+  function panelFor(which) {
+    const panel = document.querySelector(which === "A" ? SELECTORS.panel1 : SELECTORS.panel2);
+    if (panel) return panel;
+    const label = which === "A" ? /Generated image 1/i : /Generated image 2/i;
+    for (const el of document.querySelectorAll(".image-panel")) {
+      const header = el.querySelector(".panel-header") || el;
+      if (label.test(textOf(header))) return el;
+    }
+    return null;
+  }
+
   function clickMetaPanel(which) {
-    const panel = document.querySelector(
-      which === "A" ? SELECTORS.panel1 : SELECTORS.panel2
-    );
+    const panel = panelFor(which);
     if (!panel) return { ok: false, reason: `panel ${which} not found` };
 
-    const radio = panel.querySelector('input[type="radio"][name="selected_image"]');
+    const radio =
+      panel.querySelector('input[type="radio"][name="selected_image"]') ||
+      panel.querySelector('input[type="radio"]');
     panel.click();
     if (radio) {
       radio.checked = true;
@@ -541,15 +626,13 @@
       radio.dispatchEvent(new Event("change", { bubbles: true }));
     }
     panel.classList.add("selected");
-    const other = document.querySelector(
-      which === "A" ? SELECTORS.panel2 : SELECTORS.panel1
-    );
+    const other = panelFor(which === "A" ? "B" : "A");
     other?.classList.remove("selected");
 
     return {
       ok: true,
       choice: which,
-      taskKind: TASK_KINDS.METARERANKER,
+      taskKind: detectTaskKind() || TASK_KINDS.METARERANKER,
       radioValue: radio?.value || null,
       selected: Boolean(radio?.checked || panel.classList.contains("selected")),
     };
@@ -1557,7 +1640,23 @@
       stageModalTitle: stageModal?.title || null,
       // Full body for ChatGPT paste (preview alone was truncating stage guidance).
       stageModalText: stageModal?.fullText || stageModal?.text || null,
+      instructionGate: isInstructionGate(),
     };
+  }
+
+  function acceptInstructions() {
+    const form = document.querySelector('form[action*="accept_instruction"]');
+    if (!form) return { ok: false, reason: "instruction form not found" };
+    const btn = form.querySelector('button[type="submit"], input[type="submit"]');
+    if (!btn) return { ok: false, reason: "accept button not found" };
+    try {
+      const scroller = document.scrollingElement || document.documentElement;
+      scroller.scrollTop = scroller.scrollHeight;
+    } catch {
+      // ignore
+    }
+    btn.click();
+    return { ok: true, clicked: true };
   }
 
   if (window.__mindriftAnnotationOnMessage) {
@@ -1587,6 +1686,8 @@
           };
         case "ANNOTATION_PAGE_STATUS":
           return { ...getPageStatus(), build: BUILD };
+        case "ANNOTATION_ACCEPT_INSTRUCTIONS":
+          return acceptInstructions();
         case "ANNOTATION_EXTRACT":
           return extractTask();
         case "ANNOTATION_WAIT_IMAGES":

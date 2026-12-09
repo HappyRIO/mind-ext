@@ -3,8 +3,8 @@ import {
   DEFAULT_MODE,
   DEFAULT_TASK_TYPE,
   DEFAULT_IMAGE_INPUT,
-  TASK_TYPES,
   TASK_TYPE_LABELS,
+  usesNumberedImages,
   IMAGE_INPUT_LABELS,
 } from "../shared/constants.js";
 
@@ -34,9 +34,9 @@ const els = {
 
 function formatChoice(choice, taskType) {
   if (choice === "TIE" || choice === "Tie") return "Tie";
-  const sbs = taskType === TASK_TYPES.SBS_EDITING;
-  if (choice === "A") return sbs ? "Image 1" : "Image A";
-  if (choice === "B") return sbs ? "Image 2" : "Image B";
+  const numbered = usesNumberedImages(taskType);
+  if (choice === "A") return numbered ? "Image 1" : "Image A";
+  if (choice === "B") return numbered ? "Image 2" : "Image B";
   return `Image ${choice}`;
 }
 

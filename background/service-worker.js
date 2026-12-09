@@ -4,6 +4,8 @@ import {
   TASK_TYPES,
   DEFAULT_TASK_TYPE,
   TASK_TYPE_LABELS,
+  usesNumberedImages,
+  formatVisualExcellencePrompt,
   IMAGE_INPUT,
   DEFAULT_IMAGE_INPUT,
   IMAGE_INPUT_LABELS,
@@ -107,9 +109,9 @@ function publicState() {
 /** Display label for Image A/B vs Image 1/2 depending on task type. */
 function choiceLabel(choice) {
   if (choice === "TIE" || choice === "Tie") return "Tie";
-  const sbs = state.taskType === TASK_TYPES.SBS_EDITING;
-  if (choice === "A") return sbs ? "Image 1" : "Image A";
-  if (choice === "B") return sbs ? "Image 2" : "Image B";
+  const numbered = usesNumberedImages(state.taskType);
+  if (choice === "A") return numbered ? "Image 1" : "Image A";
+  if (choice === "B") return numbered ? "Image 2" : "Image B";
   return `Image ${choice}`;
 }
 
@@ -117,9 +119,18 @@ function maxTasksCap() {
   return state.maxTasks || MAX_TASKS_PER_HIT;
 }
 
-/** Append EVALUATION ONLY suffix — SBS response mode only (not Prompt A/B). */
+/**
+ * Task-specific instructions pasted with the site prompt.
+ * Visual Excellence gets the full beauty-first rubric.
+ * SBS response keeps the short evaluation-only suffix.
+ * Prompt A/B is unchanged (the chat already has that project's rules).
+ */
 function withEvalSuffix(prompt) {
-  const base = String(prompt || "").trimEnd();
+  const base = String(prompt || "").trim();
+  if (state.taskType === TASK_TYPES.VISUAL) {
+    if (/VISUAL EXCELLENCE EVALUATION/i.test(base)) return base;
+    return formatVisualExcellencePrompt(base);
+  }
   if (state.taskType !== TASK_TYPES.SBS_EDITING) return base;
   const suffix = CHATGPT_EVAL_SUFFIX;
   if (!base) return suffix;
@@ -829,6 +840,7 @@ function looksLikeAnnotationUrl(url = "") {
     /azurewebsites\.net/i.test(url) ||
     /projectId=sr_metareranker/i.test(url) ||
     /projectId=sbs_editing/i.test(url) ||
+    /projectId=sbs_general_pr_metareranker/i.test(url) ||
     /label-exhed/i.test(url)
   );
 }
@@ -839,6 +851,9 @@ function urlMatchesTaskType(url = "", taskType = state.taskType) {
   }
   if (taskType === TASK_TYPES.METARERANKER) {
     return /projectId=sr_metareranker/i.test(url);
+  }
+  if (taskType === TASK_TYPES.VISUAL) {
+    return /projectId=sbs_general_pr_metareranker/i.test(url);
   }
   return false;
 }
@@ -1031,20 +1046,20 @@ async function maybeCompressImageForMessage({ base64, mime, filename }) {
 }
 
 function imageLinkLabel(filename, index, total, refsLen) {
-  const sbs = state.taskType === TASK_TYPES.SBS_EDITING;
+  const numbered = usesNumberedImages(state.taskType);
   if (/^reference-/i.test(filename || "")) {
     const n = Number(String(filename).match(/(\d+)/)?.[1] || index + 1);
     return `Reference ${n}`;
   }
   if (/image-A/i.test(filename || "") || index === refsLen) {
-    return sbs ? "Image 1" : "Image A";
+    return numbered ? "Image 1" : "Image A";
   }
   if (/image-B/i.test(filename || "") || index === refsLen + 1) {
-    return sbs ? "Image 2" : "Image B";
+    return numbered ? "Image 2" : "Image B";
   }
   if (index < refsLen) return `Reference ${index + 1}`;
-  if (index === total - 2) return sbs ? "Image 1" : "Image A";
-  if (index === total - 1) return sbs ? "Image 2" : "Image B";
+  if (index === total - 2) return numbered ? "Image 1" : "Image A";
+  if (index === total - 1) return numbered ? "Image 2" : "Image B";
   return `Image ${index + 1}`;
 }
 
@@ -2243,6 +2258,29 @@ async function prepareSession() {
     throw new Error(status?.reason || "Annotation page not ready");
   }
 
+  if (status?.instructionGate) {
+    setPhase("prepare", "Accepting instructions…");
+    log('Instruction gate — clicking "I have read the instructions, proceed to training"');
+    const accepted = await sendToTab(
+      state.annotationTabId,
+      "ANNOTATION_ACCEPT_INSTRUCTIONS"
+    );
+    if (!accepted?.ok) {
+      throw new Error(accepted?.reason || "Could not accept instructions");
+    }
+    setPhase("prepare_reload", "Waiting for the first task after instructions…");
+    const next = await waitForNextAnnotationTask(
+      state.annotationTabId,
+      status.fingerprint || "instruction-gate",
+      120000
+    );
+    if (!next?.ok) {
+      throw new Error(next?.reason || "Task did not appear after accepting instructions");
+    }
+    status = await probeAnnotationStatus();
+    log("Instructions accepted — task page is ready");
+  }
+
   log(
     `Status: expired=${Boolean(status.expired || status.modalVisible)}, timer="${status.timerText || ""}"`
   );
@@ -2703,7 +2741,10 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
   // Auto-retry of the same task keeps parseAttempts so we only resend once.
   state.lastReply = null;
   state.lastParse = null;
-  if (!preserveParseAttempts) state.parseAttempts = 0;
+  if (!preserveParseAttempts) {
+    state.parseAttempts = 0;
+    state.tieNudges = 0;
+  }
   emit();
 
   // Training guard: never extract/paste while a feedback banner or
@@ -3204,6 +3245,53 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
   }
   state.parseAttempts = 0;
 
+  // Visual Excellence has no tie. Ask once for a real winner before confirm/skip.
+  if (
+    state.taskType === TASK_TYPES.VISUAL &&
+    parsed.ok &&
+    isTie(parsed) &&
+    (state.tieNudges || 0) < 1
+  ) {
+    state.tieNudges = 1;
+    log(
+      "Tie is not allowed on Visual Excellence — asking ChatGPT to pick Image 1 or Image 2",
+      "warn"
+    );
+    const nudged = await nudgeChatgptForAnswer(gptId, {
+      previousCount: reply?.messageCount || 0,
+      instruction: formatVisualExcellencePrompt(
+        "Your previous answer was a Tie. This project does not allow a tie. Step 1 always has a winner. Re-judge the SAME images already in this chat and pick Image 1 or Image 2."
+      ),
+    });
+    if (nudged?.text) {
+      state.lastReply = nudged.text;
+      reply = nudged;
+      parsed = parseEvaluationReply(nudged.text);
+      state.lastParse = parsed;
+    }
+  }
+
+  if (state.taskType === TASK_TYPES.VISUAL && (!parsed.ok || isTie(parsed))) {
+    const reason = isTie(parsed)
+      ? "Tie is not allowed on Visual Excellence — pick Image 1 or Image 2"
+      : parsed.reason || "unreadable Visual Excellence reply";
+    log(reason, "warn");
+    if (state.mode === MODES.AUTO) {
+      throw new Error(reason);
+    }
+    setPhase("confirm_retry_parse", `${reason}. Retry chat or Stop.`);
+    const action = await waitForConfirm("parse_fail", {
+      reason,
+      reply: state.lastReply || reply?.text,
+    });
+    if (action === "retry") {
+      state.parseAttempts = 0;
+      state.tieNudges = 0;
+      return runOneTask();
+    }
+    throw new Error("Stopped after Visual Excellence reply without a winner");
+  }
+
   const confLabel = parsed.confidenceNote
     ? `${parsed.confidence} (${parsed.confidenceNote})`
     : parsed.confidence;
@@ -3228,9 +3316,13 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
     if (action === "stop") throw new Error("Stopped by user");
   }
 
-  if (isTie(parsed) || isExtraLow(parsed.confidence)) {
+  if (
+    isExtraLow(parsed.confidence) ||
+    (isTie(parsed) && state.taskType !== TASK_TYPES.VISUAL)
+  ) {
     const why = isTie(parsed) ? "Winner is Tie" : "Confidence Extra Low";
     // SBS UI has no Tie control — still skip & wait expire (same as Extra Low).
+    // Visual Excellence never reaches this on a tie: that project must pick a winner.
     log(`${why} → skip selection, wait for task expiry`, "warn");
     setPhase("skip_expire", `${why}: waiting for task to expire / next pair…`);
     const wait = await waitForNextAnnotationTask(
@@ -3481,7 +3573,7 @@ async function waitForExistingChatgptReply(gptId, previousCount) {
  * Never paste/send while the current turn is still generating — that left
  * orphan nudge text in the composer and raced the real answer.
  */
-async function nudgeChatgptForAnswer(gptId, { previousCount = 0 } = {}) {
+async function nudgeChatgptForAnswer(gptId, { previousCount = 0, instruction = null } = {}) {
   assertRunning();
   await showTabForPhase("paste");
 
@@ -3544,12 +3636,17 @@ async function nudgeChatgptForAnswer(gptId, { previousCount = 0 } = {}) {
     }
   }
 
-  const body = withEvalSuffix(
-    `Please answer the LATEST attached images/task only. Ignore prior training-feedback discussion.\n\n` +
-      `Start your reply with exactly these two lines:\n` +
-      `Winner: Image 1  (or Image 2 / Image A / Image B / Tie)\n` +
-      `Confidence: High  (or Extra High / Medium / Low / Extra Low)`
-  );
+  const winnerLine =
+    state.taskType === TASK_TYPES.VISUAL
+      ? `Winner: Image 1\nor\nWinner: Image 2\nConfidence: High  (or Extra High / Medium / Low / Extra Low)\nNever answer Tie.`
+      : `Winner: Image 1  (or Image 2 / Image A / Image B / Tie)\nConfidence: High  (or Extra High / Medium / Low / Extra Low)`;
+  const body =
+    instruction ||
+    withEvalSuffix(
+      `Please answer the LATEST attached images/task only. Ignore prior training-feedback discussion.\n\n` +
+        `Start your reply with exactly these two lines:\n` +
+        winnerLine
+    );
 
   const paste = await sendToTab(
     gptId,
