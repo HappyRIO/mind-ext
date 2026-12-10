@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.77";
+  const BUILD = "0.2.78";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -202,11 +202,16 @@
     }
     const panel = el.closest(".image-panel, #panel-1, #panel-2, [id^='panel-']");
     if (panel) {
-      if (which === "B" && (panel.id === "panel-2" || panel.querySelector("#img-2"))) return true;
-      if (which === "A" && (panel.id === "panel-1" || panel.querySelector("#img-1"))) return true;
-      const header = textOf(panel.querySelector(".panel-header") || panel);
-      if (which === "B" && /generated image 2/i.test(header)) return true;
-      if (which === "A" && /generated image 1/i.test(header)) return true;
+      const has1 = Boolean(panel.querySelector("#img-1"));
+      const has2 = Boolean(panel.querySelector("#img-2"));
+      // A wrapper that holds both generated images is not a choice panel.
+      if (!(has1 && has2)) {
+        if (which === "B" && (panel.id === "panel-2" || has2)) return true;
+        if (which === "A" && (panel.id === "panel-1" || has1)) return true;
+        const header = textOf(panel.querySelector(".panel-header") || panel);
+        if (which === "B" && /generated image 2/i.test(header)) return true;
+        if (which === "A" && /generated image 1/i.test(header)) return true;
+      }
     }
     const labelText = textOf(el.closest("label") || el.parentElement);
     if (which === "B" && /generated image 2|image 2/i.test(labelText)) return true;
@@ -988,24 +993,46 @@
       };
     }
 
-    const otherRadio = visualRadio(which === "A" ? "B" : "A");
-    const otherPanel = visualPanel(which === "A" ? "B" : "A");
+    const otherWhich = which === "A" ? "B" : "A";
+    let otherRadio = visualRadio(otherWhich);
+    if (otherRadio === radio) otherRadio = null;
+    const otherPanel = visualPanel(otherWhich);
+    const labelEl =
+      (radio.id && document.querySelector(`label[for="${CSS.escape(radio.id)}"]`)) ||
+      radio.closest("label");
+
+    const applyChoice = () => {
+      const current = visualRadio(which) || radio;
+      const groupName = current.name;
+      for (const el of listVisualChoiceInputs()) {
+        if (el === current) continue;
+        if (groupName && el.name && el.name !== groupName) continue;
+        if (el.checked) {
+          el.checked = false;
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }
+      if (otherRadio && otherRadio !== current) {
+        otherRadio.checked = false;
+      }
+      current.disabled = false;
+      current.checked = true;
+      current.dispatchEvent(new Event("input", { bubbles: true }));
+      current.dispatchEvent(new Event("change", { bubbles: true }));
+      return current;
+    };
+
     if (!radio.checked) {
       const header = panel?.querySelector(".panel-header") || radio;
-      pointerClick(radio);
+      pointerClick(labelEl || radio);
       if (!radio.checked) pointerClick(header);
       if (!radio.checked) pointerClick(panel);
-      radio.checked = true;
-      radio.dispatchEvent(new Event("input", { bubbles: true }));
-      radio.dispatchEvent(new Event("change", { bubbles: true }));
+      if (!radio.checked) pointerClick(visualImage(which));
     }
-    if (otherRadio) {
-      otherRadio.checked = false;
-      otherRadio.dispatchEvent(new Event("input", { bubbles: true }));
-      otherRadio.dispatchEvent(new Event("change", { bubbles: true }));
-    }
+    radio = applyChoice();
     panel?.classList.add("selected");
-    otherPanel?.classList.remove("selected");
+    if (otherPanel && otherPanel !== panel) otherPanel.classList.remove("selected");
 
     // Hotkey 1 / 2 is the documented selector on this page.
     try {
@@ -1026,19 +1053,27 @@
       // ignore
     }
 
+    // Hotkeys can toggle a choice that the click already set — force it again.
+    radio = applyChoice() || radio;
+    panel = visualPanel(which) || panel;
+    panel?.classList.add("selected");
+
     const label =
       textOf(panel?.querySelector("#panel-label-1, #panel-label-2, .panel-header")) ||
       (which === "B" ? "Generated image 2" : "Generated image 1");
-    const selected = Boolean(radio.checked) && !otherRadio?.checked;
+    const checkedNow = visualRadio(which) || radio;
+    const selected = Boolean(checkedNow?.checked);
     return {
       ok: selected,
       selected,
       choice: which,
       taskKind: TASK_KINDS.VISUAL,
       label,
-      radioValue: radio.value || null,
+      radioValue: checkedNow?.value || radio.value || null,
       method: "selected-image-radio",
-      reason: selected ? undefined : "failed to check selected_image radio",
+      reason: selected
+        ? undefined
+        : `failed to check selected_image radio (${visualChoiceValue(which)} checked=${Boolean(checkedNow?.checked)})`,
     };
   }
 
