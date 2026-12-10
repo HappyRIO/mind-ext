@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.78";
+  const BUILD = "0.2.79";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -962,7 +962,60 @@
     };
   }
 
-  function clickVisualPanel(which) {
+  function choiceInputsFor(which) {
+    const value = visualChoiceValue(which);
+    const aliases = new Set(visualValueAliases(which));
+    const found = [];
+    const seen = new Set();
+    const add = (el) => {
+      if (!el || seen.has(el)) return;
+      seen.add(el);
+      found.push(el);
+    };
+    for (const el of document.querySelectorAll('input[name="selected_image"], input[type="radio"]')) {
+      const v = inputValue(el).toLowerCase();
+      if (v === value || aliases.has(v) || radioMatchesChoice(el, which)) add(el);
+    }
+    add(visualRadio(which));
+    return found;
+  }
+
+  function visualChoiceIsChecked(which) {
+    return choiceInputsFor(which).some((el) => el.checked);
+  }
+
+  function forceVisualChoiceChecked(which) {
+    const targets = choiceInputsFor(which);
+    const primary = targets[0] || visualRadio(which);
+    if (!primary) return null;
+    const group = primary.name || "selected_image";
+    for (const el of document.querySelectorAll(`input[name="${group}"]`)) {
+      if (targets.includes(el) || el === primary) continue;
+      el.checked = false;
+      el.removeAttribute("checked");
+    }
+    for (const el of targets.length ? targets : [primary]) {
+      el.disabled = false;
+      el.checked = true;
+      el.setAttribute("checked", "checked");
+    }
+    primary.disabled = false;
+    primary.checked = true;
+    primary.dispatchEvent(new Event("input", { bubbles: true }));
+    primary.dispatchEvent(new Event("change", { bubbles: true }));
+    // Page change handlers can reset the control; set it again without another reset.
+    for (const el of choiceInputsFor(which)) {
+      el.disabled = false;
+      el.checked = true;
+      el.setAttribute("checked", "checked");
+    }
+    const live = visualRadio(which) || primary;
+    live.disabled = false;
+    live.checked = true;
+    return live;
+  }
+
+  async function clickVisualPanel(which) {
     // Form posts selected_image=image_1|image_2. image_1 is Generated image 1.
     let radio = visualRadio(which);
     let panel = visualPanel(which);
@@ -977,6 +1030,7 @@
           break;
         }
       }
+      await sleep(80);
       radio = visualRadio(which);
       panel = visualPanel(which) || panel;
     }
@@ -994,47 +1048,18 @@
     }
 
     const otherWhich = which === "A" ? "B" : "A";
-    let otherRadio = visualRadio(otherWhich);
-    if (otherRadio === radio) otherRadio = null;
     const otherPanel = visualPanel(otherWhich);
     const labelEl =
       (radio.id && document.querySelector(`label[for="${CSS.escape(radio.id)}"]`)) ||
       radio.closest("label");
+    const header = panel?.querySelector(".panel-header") || radio;
 
-    const applyChoice = () => {
-      const current = visualRadio(which) || radio;
-      const groupName = current.name;
-      for (const el of listVisualChoiceInputs()) {
-        if (el === current) continue;
-        if (groupName && el.name && el.name !== groupName) continue;
-        if (el.checked) {
-          el.checked = false;
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-          el.dispatchEvent(new Event("change", { bubbles: true }));
-        }
-      }
-      if (otherRadio && otherRadio !== current) {
-        otherRadio.checked = false;
-      }
-      current.disabled = false;
-      current.checked = true;
-      current.dispatchEvent(new Event("input", { bubbles: true }));
-      current.dispatchEvent(new Event("change", { bubbles: true }));
-      return current;
-    };
+    pointerClick(labelEl || radio);
+    pointerClick(header);
+    pointerClick(panel);
+    pointerClick(visualImage(which));
+    await sleep(60);
 
-    if (!radio.checked) {
-      const header = panel?.querySelector(".panel-header") || radio;
-      pointerClick(labelEl || radio);
-      if (!radio.checked) pointerClick(header);
-      if (!radio.checked) pointerClick(panel);
-      if (!radio.checked) pointerClick(visualImage(which));
-    }
-    radio = applyChoice();
-    panel?.classList.add("selected");
-    if (otherPanel && otherPanel !== panel) otherPanel.classList.remove("selected");
-
-    // Hotkey 1 / 2 is the documented selector on this page.
     try {
       const key = which === "B" ? "2" : "1";
       const opts = {
@@ -1053,16 +1078,27 @@
       // ignore
     }
 
-    // Hotkeys can toggle a choice that the click already set — force it again.
-    radio = applyChoice() || radio;
+    await sleep(60);
+    radio = forceVisualChoiceChecked(which) || radio;
     panel = visualPanel(which) || panel;
     panel?.classList.add("selected");
+    if (otherPanel && otherPanel !== panel) otherPanel.classList.remove("selected");
+    await sleep(40);
+    if (!visualChoiceIsChecked(which)) {
+      radio = forceVisualChoiceChecked(which) || radio;
+    }
 
     const label =
       textOf(panel?.querySelector("#panel-label-1, #panel-label-2, .panel-header")) ||
       (which === "B" ? "Generated image 2" : "Generated image 1");
     const checkedNow = visualRadio(which) || radio;
-    const selected = Boolean(checkedNow?.checked);
+    const selected = visualChoiceIsChecked(which) || Boolean(checkedNow?.checked);
+    const snapshot = choiceInputsFor(which)
+      .map(
+        (el) =>
+          `${el.tagName.toLowerCase()}[type=${el.type || ""} name=${el.name || ""} value=${inputValue(el)} checked=${Boolean(el.checked)}]`
+      )
+      .join(", ");
     return {
       ok: selected,
       selected,
@@ -1073,7 +1109,7 @@
       method: "selected-image-radio",
       reason: selected
         ? undefined
-        : `failed to check selected_image radio (${visualChoiceValue(which)} checked=${Boolean(checkedNow?.checked)})`,
+        : `failed to check selected_image radio (${visualChoiceValue(which)}; ${snapshot || "no matching inputs"})`,
     };
   }
 
@@ -1109,7 +1145,7 @@
     const choice = which === "B" ? "B" : "A";
     const kind = detectTaskKind();
     if (kind === TASK_KINDS.VISUAL) {
-      return { ...clickVisualPanel(choice), fingerprint: match.fingerprint };
+      return { ...(await clickVisualPanel(choice)), fingerprint: match.fingerprint };
     }
     if (kind === TASK_KINDS.SBS) {
       // Must await — spreading the Promise dropped ok/selected and always failed select.
@@ -1148,10 +1184,22 @@
 
     // Visual Excellence will not submit until selected_image is set.
     if (detectTaskKind() === TASK_KINDS.VISUAL) {
-      const chosen =
+      let chosen =
         document.querySelector(
           '#labelForm input[name="selected_image"]:checked, .task-root input[name="selected_image"]:checked, input[name="selected_image"]:checked'
         ) || listVisualChoiceInputs().find((el) => el.checked);
+      if (!chosen) {
+        const checkedA = visualChoiceIsChecked("A");
+        const checkedB = visualChoiceIsChecked("B");
+        if (!checkedA && !checkedB) {
+          // Last resort: if a panel is marked selected, force that radio on.
+          if (visualPanel("B")?.classList.contains("selected")) forceVisualChoiceChecked("B");
+          else if (visualPanel("A")?.classList.contains("selected")) forceVisualChoiceChecked("A");
+        }
+        chosen =
+          document.querySelector('input[name="selected_image"]:checked') ||
+          listVisualChoiceInputs().find((el) => el.checked);
+      }
       if (!chosen) {
         return {
           ok: false,
