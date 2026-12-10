@@ -1372,10 +1372,18 @@
     const conf = after.match(
       /Confidence\s*:\s*(Extra\s+High|Extra\s+Low|High|Medium|Low)\b(?=\s*(?:\(|\n|$|[.;,—-]))/i
     );
-    if (!conf) return null;
-    // "Extra" may still be streaming toward "Extra High"/"Extra Low".
-    if (/Confidence\s*:\s*Extra\s*$/i.test(after)) return null;
-    return `${winner[1].toUpperCase()}|${conf[1].replace(/\s+/g, " ").toLowerCase()}`;
+    if (conf) {
+      // "Extra" may still be streaming toward "Extra High"/"Extra Low".
+      if (/Confidence\s*:\s*Extra\s*$/i.test(after)) return null;
+      return `${winner[1].toUpperCase()}|${conf[1].replace(/\s+/g, " ").toLowerCase()}`;
+    }
+    // Numeric scores such as "Confidence: 0.93" or "Confidence: 93%".
+    if (/Confidence(?:\s*score)?\s*:\s*\d*[.,]?\s*$/i.test(after)) return null;
+    const numeric = after.match(
+      /Confidence(?:\s*score)?\s*:\s*(\d+[.,]\d+|\.\d+|\d+\s*%|\d{1,3}(?:\s*\/\s*100)?)\b(?=\s*(?:\(|\n|$|[.;,—-]))/i
+    );
+    if (!numeric) return null;
+    return `${winner[1].toUpperCase()}|${numeric[1].replace(/\s+/g, "").toLowerCase()}`;
   }
 
   async function waitForNewReply(

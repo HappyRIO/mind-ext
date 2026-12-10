@@ -23,6 +23,7 @@ import {
   PASTE_GAP_MS,
   ATTACH_MAX_ATTEMPTS,
   CHATGPT_EVAL_SUFFIX,
+  CHATGPT_TASK_SUFFIX,
   IMAGE_COMPRESS_MAX_EDGE,
   IMAGE_COMPRESS_JPEG_QUALITY,
   IMAGE_MAX_BASE64_CHARS,
@@ -126,17 +127,19 @@ function maxTasksCap() {
 
 /**
  * Task-specific instructions pasted with the site prompt.
- * Visual Excellence / Prompt A/B: paste the site prompt only — the ChatGPT
- * project chat already holds the evaluation rules.
+ * ChatGPT project chat holds the evaluation rules.
  * SBS response keeps the short evaluation-only suffix.
+ * Every paste ends with a short reminder to evaluate this pair only.
  */
 function withEvalSuffix(prompt) {
-  const base = String(prompt || "").trim();
-  if (state.taskType !== TASK_TYPES.SBS_EDITING) return base;
-  const suffix = CHATGPT_EVAL_SUFFIX;
-  if (!base) return suffix;
-  if (/EVALUATION ONLY:/i.test(base)) return base;
-  return `${base}\n\n${suffix}`;
+  let base = String(prompt || "").trim();
+  if (state.taskType === TASK_TYPES.SBS_EDITING) {
+    if (!base) base = CHATGPT_EVAL_SUFFIX;
+    else if (!/EVALUATION ONLY:/i.test(base)) base = `${base}\n\n${CHATGPT_EVAL_SUFFIX}`;
+  }
+  if (/Reopen and review both mandatory source files for this evaluation first/i.test(base)) return base;
+  if (!base) return CHATGPT_TASK_SUFFIX;
+  return `${base}\n\n${CHATGPT_TASK_SUFFIX}`;
 }
 
 function syncMaxTasksFromProgress(progress) {

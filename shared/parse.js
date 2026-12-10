@@ -12,7 +12,40 @@
  *   **Winner:** Image 1 (1st candidate)
  *   **Confidence:** High
  * so we strip light markdown before matching.
+ *
+ * Models sometimes emit a numeric score instead of a named level:
+ *   Winner: Image B
+ *   Confidence: 0.93
  */
+
+function mapNumericConfidence(raw, { percent = false } = {}) {
+  const n = Number(String(raw || "").replace(",", "."));
+  if (!Number.isFinite(n)) return null;
+  let score = n;
+  if (percent || score > 1) score = score / 100;
+  if (score < 0 || score > 1) return null;
+  let confidence = "Extra Low";
+  if (score >= 0.9) confidence = "Extra High";
+  else if (score >= 0.75) confidence = "High";
+  else if (score >= 0.5) confidence = "Medium";
+  else if (score >= 0.3) confidence = "Low";
+  return { confidence, confidenceNote: String(raw).trim() };
+}
+
+function parseNumericConfidence(normalized) {
+  const match =
+    normalized.match(
+      /Confidence(?:\s*score)?\s*:\s*(\d+[.,]\d+|\.\d+)\s*(%)?/i
+    ) ||
+    normalized.match(/Confidence(?:\s*score)?\s*:\s*(\d+(?:[.,]\d+)?)\s*%/i) ||
+    normalized.match(
+      /Confidence(?:\s*score)?\s*:\s*(\d{1,3})(?:\s*\/\s*100)?\b/i
+    );
+  if (!match) return null;
+  const raw = match[1];
+  const percent = Boolean(match[2]) || /%/.test(match[0]) || Number(String(raw).replace(",", ".")) > 1;
+  return mapNumericConfidence(raw, { percent });
+}
 export function parseEvaluationReply(text) {
   if (!text || typeof text !== "string") {
     return { ok: false, reason: "empty reply" };
@@ -86,6 +119,12 @@ export function parseEvaluationReply(text) {
       /Confidence\s*:\s*(?:Extra\s*High|Extra\s*Low|High|Medium|Low)\s*\(([^)]+)\)/i
     );
     if (noteMatch) confidenceNote = noteMatch[1].trim();
+  } else {
+    const numeric = parseNumericConfidence(normalized);
+    if (numeric) {
+      confidence = numeric.confidence;
+      confidenceNote = numeric.confidenceNote;
+    }
   }
 
   if (!choice) {

@@ -104,6 +104,10 @@ export const IMAGE_MAX_BASE64_CHARS = 40 * 1024 * 1024;
 /** Appended at the end of ChatGPT pastes in SBS response mode only. */
 export const CHATGPT_EVAL_SUFFIX =
   "(EVALUATION ONLY: Do NOT generate or edit any image. Read the official source instructions, compare Image 1 and Image 2 against the above prompt and references, and select the better candidate using the required evaluation format.)";
+
+/** Short closer so ChatGPT evaluates this pair instead of writing a process note. */
+export const CHATGPT_TASK_SUFFIX =
+  "Reopen and review both mandatory source files for this evaluation first. Then inspect the current images and reply with correct output format of instruction";
 /** Idle wait after send before giving up (extended while Thinking/streaming). */
 export const CHAT_REPLY_TIMEOUT_MS = 10 * 60 * 1000;
 /** Absolute ceiling including long Thinking + streaming. */
