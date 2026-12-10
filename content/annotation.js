@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.74";
+  const BUILD = "0.2.77";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -160,27 +160,107 @@
     return which === "B" ? "image_2" : "image_1";
   }
 
+  function inputValue(el) {
+    return String(el?.value || el?.getAttribute?.("value") || "").trim();
+  }
+
+  function listVisualChoiceInputs() {
+    const seen = new Set();
+    const out = [];
+    const selectors = [
+      'input[name="selected_image"]',
+      '.task-root input[type="radio"]',
+      '#labelForm input[type="radio"]',
+      '.image-panel input[type="radio"]',
+      '#panel-1 input[type="radio"]',
+      '#panel-2 input[type="radio"]',
+    ];
+    for (const sel of selectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        out.push(el);
+      }
+    }
+    return out;
+  }
+
+  function visualValueAliases(which) {
+    return which === "B"
+      ? ["image_2", "image2", "image-2", "img_2", "img-2", "image_b", "b", "2"]
+      : ["image_1", "image1", "image-1", "img_1", "img-1", "image_a", "a", "1"];
+  }
+
+  function radioMatchesChoice(el, which) {
+    if (!el) return false;
+    const aliases = visualValueAliases(which);
+    const value = inputValue(el).toLowerCase().replace(/\s+/g, "_");
+    if (aliases.includes(value)) return true;
+    const id = String(el.id || "").toLowerCase();
+    if (aliases.some((a) => id === a || id.endsWith(`-${a}`) || id.endsWith(`_${a}`))) {
+      return true;
+    }
+    const panel = el.closest(".image-panel, #panel-1, #panel-2, [id^='panel-']");
+    if (panel) {
+      if (which === "B" && (panel.id === "panel-2" || panel.querySelector("#img-2"))) return true;
+      if (which === "A" && (panel.id === "panel-1" || panel.querySelector("#img-1"))) return true;
+      const header = textOf(panel.querySelector(".panel-header") || panel);
+      if (which === "B" && /generated image 2/i.test(header)) return true;
+      if (which === "A" && /generated image 1/i.test(header)) return true;
+    }
+    const labelText = textOf(el.closest("label") || el.parentElement);
+    if (which === "B" && /generated image 2|image 2/i.test(labelText)) return true;
+    if (which === "A" && /generated image 1|image 1/i.test(labelText)) return true;
+    return false;
+  }
+
   function visualRadio(which) {
     const value = visualChoiceValue(which);
-    return (
+    const exact =
       document.querySelector(`.task-root input[name="selected_image"][value="${value}"]`) ||
-      document.querySelector(`#labelForm input[name="selected_image"][value="${value}"]`)
+      document.querySelector(`#labelForm input[name="selected_image"][value="${value}"]`) ||
+      document.querySelector(`input[name="selected_image"][value="${value}"]`);
+    if (exact) return exact;
+
+    const inputs = listVisualChoiceInputs();
+    const byValue = inputs.find(
+      (el) => inputValue(el).toLowerCase() === value || radioMatchesChoice(el, which)
     );
+    if (byValue) return byValue;
+
+    const panel =
+      document.querySelector(which === "B" ? "#panel-2" : "#panel-1") ||
+      panelFor(which);
+    const inPanel =
+      panel?.querySelector('input[name="selected_image"]') ||
+      panel?.querySelector('input[type="radio"]') ||
+      panel?.querySelector('input[type="checkbox"]');
+    if (inPanel) return inPanel;
+
+    const named = inputs.filter((el) => el.name === "selected_image" || el.type === "radio");
+    if (named.length === 2) return which === "B" ? named[1] : named[0];
+    return null;
   }
 
   function visualPanel(which) {
     const radio = visualRadio(which);
     return (
       radio?.closest(".image-panel") ||
-      document.querySelector(which === "B" ? "#panel-2" : "#panel-1")
+      document.querySelector(which === "B" ? "#panel-2" : "#panel-1") ||
+      panelFor(which)
     );
   }
 
   function visualImage(which) {
+    const byId = document.querySelector(
+      which === "B" ? ".task-root #img-2, #img-2" : ".task-root #img-1, #img-1"
+    );
+    if (byId) return byId;
     const panel = visualPanel(which);
-    const img = panel?.querySelector("img:not(#lb-img)");
+    const img = panel?.querySelector(`#img-${which === "B" ? "2" : "1"}`) ||
+      panel?.querySelector("img:not(#lb-img)");
     if (img) return img;
-    return document.querySelector(which === "B" ? ".task-root #img-2, #img-2" : ".task-root #img-1, #img-1");
+    return null;
   }
 
   function generatedImageByLabel(n) {
@@ -879,15 +959,32 @@
 
   function clickVisualPanel(which) {
     // Form posts selected_image=image_1|image_2. image_1 is Generated image 1.
-    const radio = visualRadio(which);
-    const panel = visualPanel(which);
+    let radio = visualRadio(which);
+    let panel = visualPanel(which);
     if (!radio) {
+      const header = panel?.querySelector(".panel-header");
+      pointerClick(header || panel);
+      pointerClick(visualImage(which));
+      const want = which === "B" ? /generated image 2/i : /generated image 1/i;
+      for (const el of document.querySelectorAll("label, .panel-header, .image-panel")) {
+        if (want.test(textOf(el))) {
+          pointerClick(el);
+          break;
+        }
+      }
+      radio = visualRadio(which);
+      panel = visualPanel(which) || panel;
+    }
+    if (!radio) {
+      const seen = listVisualChoiceInputs()
+        .map((el) => `${el.name || el.type || "input"}=${inputValue(el) || el.id || "?"}`)
+        .join(", ");
       return {
         ok: false,
         selected: false,
         choice: which,
         taskKind: TASK_KINDS.VISUAL,
-        reason: `radio ${visualChoiceValue(which)} not found`,
+        reason: `radio ${visualChoiceValue(which)} not found${seen ? ` (saw ${seen})` : ""}`,
       };
     }
 
@@ -1016,9 +1113,10 @@
 
     // Visual Excellence will not submit until selected_image is set.
     if (detectTaskKind() === TASK_KINDS.VISUAL) {
-      const chosen = document.querySelector(
-        '#labelForm input[name="selected_image"]:checked, .task-root input[name="selected_image"]:checked'
-      );
+      const chosen =
+        document.querySelector(
+          '#labelForm input[name="selected_image"]:checked, .task-root input[name="selected_image"]:checked, input[name="selected_image"]:checked'
+        ) || listVisualChoiceInputs().find((el) => el.checked);
       if (!chosen) {
         return {
           ok: false,
