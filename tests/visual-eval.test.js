@@ -254,6 +254,56 @@ test("Beauty Gap accepts nearby wording and a value on the next line", () => {
   assert.equal(bullet.beautyGap, "clearly more beautiful");
 });
 
+test("Final Decision Retained keeps the Step 1 winner", () => {
+  const reply = `**Training:** 2/53
+
+**Winner:** Image 1\\
+**Confidence:** High\\
+**Safety:** Equal\\
+**Initial Beauty:** Image 1\\
+**Beauty Gap:** Clear\\
+**Step 1 Winner:** Image 1\\
+**Prompt Adherence:** Image 2\\
+**Final Decision:** Retained
+
+**Reasoning:**
+- **Prompt adherence:** Image 2 has more accurate lettering.
+- **Conclusion:** Image 1 retains its advantage.
+
+**Source Verification:** Reopened the official rules.`;
+  const parsed = parseFinalReply(reply, {
+    step1Winner: "Image 1",
+    initialBeauty: "Image 1",
+    beautyGap: "clearly more beautiful",
+  });
+  assert.equal(parsed.ok, true, parsed.reason);
+  assert.equal(parsed.finalDecision, "Step 1 confirmed");
+  assert.equal(parsed.winnerLabel, "Image 1");
+  assert.equal(parsed.choice, "A");
+});
+
+test("narrative Step 1 and final replies keep an explicit Image 1 choice", () => {
+  const step1 = `Step 1: Beauty first. Image 1 uses its viewpoint and has depth. Image 2 is clean but empty. Now check for defects: neither image has anything broken. Image 1 wins Step 1.`;
+  const parsedStep1 = parseStep1Reply(step1);
+  assert.equal(parsedStep1.ok, true, parsedStep1.reason);
+  assert.equal(parsedStep1.step1Winner, "Image 1");
+  assert.equal(parsedStep1.choice, null);
+
+  const final = `${step1}
+
+Step 2: Prompt adherence. Both give a white robotic hand. Image 1 also delivers the prompt better.
+
+Conclusion: Image 1 won Step 1 and is ahead on the prompt as well, so the choice is easy. Image 1 is the correct answer.`;
+  const parsed = parseFinalReply(final, {
+    step1Winner: "Image 1",
+    initialBeauty: "Image 1",
+    beautyGap: "slightly more beautiful",
+  });
+  assert.equal(parsed.ok, true, parsed.reason);
+  assert.equal(parsed.winnerLabel, "Image 1");
+  assert.equal(parsed.choice, "A");
+});
+
 test("missing or invalid fields are errors", () => {
   assert.equal(parseStep1Reply("Safety: Pass").ok, false);
   assert.equal(parseFinalReply("Winner: Image A\nFinal Decision: Step 1 confirmed", { step1Winner: "Image 1" }).ok, false);

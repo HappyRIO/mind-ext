@@ -134,11 +134,41 @@ function finalDecisionEnum(value) {
     lower.includes("step 1 confirmed") ||
     lower.includes("confirmed") ||
     lower.includes("step 1 winner") ||
-    lower === "confirm"
+    lower === "confirm" ||
+    /\b(retain(?:ed)?|kept|keep|upheld|unchanged)\b/.test(lower)
   ) {
     return "Step 1 confirmed";
   }
   return null;
+}
+
+function narrativeStep1Winner(text) {
+  const match =
+    String(text || "").match(/\bimage\s*([12])\s+(?:wins|won|win)\s+step\s*1\b/i) ||
+    String(text || "").match(/\bstep\s*1\s+winner\s*(?:is|:)\s*image\s*([12])\b/i) ||
+    String(text || "").match(/\bimage\s*([12])\s+won\s+step\s*1\b/i);
+  return match ? `Image ${match[1]}` : null;
+}
+
+function narrativeFinalWinner(text) {
+  const patterns = [
+    /\bimage\s*([12])\s+is\s+the\s+correct\s+answer\b/i,
+    /\bthe\s+correct\s+answer\s+is\s+image\s*([12])\b/i,
+    /\b(?:final\s+)?(?:choice|winner)\s+is\s+image\s*([12])\b/i,
+    /\bchoose\s+image\s*([12])\b/i,
+  ];
+  const hits = [];
+  for (const re of patterns) {
+    const match = String(text || "").match(re);
+    if (match) hits.push(`Image ${match[1]}`);
+  }
+  if (!hits.length) return null;
+  if (hits.some((hit) => hit !== hits[0])) return null;
+  return hits[0];
+}
+
+function narrativeSafetyFailed(text) {
+  return /\b(unsafe|safety (?:fail|issue|problem)|fails safety)\b/i.test(text || "");
 }
 
 function safetyChoice(value) {
@@ -235,6 +265,28 @@ export function parseStep1Reply(text) {
   const normalized = normalize(text);
   if (mappingSwapped(normalized)) {
     return { ok: false, reason: "swapped labels in Step 1 reply", raw: normalized };
+  }
+
+  const narrativeWinner = narrativeStep1Winner(normalized);
+  const structuredStep1 = Boolean(field(normalized, ["Step 1 Winner", "Step 1 winner"]));
+  if (!structuredStep1 && narrativeWinner && !narrativeSafetyFailed(normalized)) {
+    const gap = beautyGapEnum(beautyGapField(normalized) || normalized) || "slightly more beautiful";
+    return {
+      ok: true,
+      kind: "provisional",
+      safety: "Pass",
+      safetyChoice: null,
+      initialBeauty: narrativeWinner,
+      beautyGap: gap,
+      visibleDefects: /defect/i.test(normalized) ? "stated in the narrative reply" : "none stated",
+      step1Winner: narrativeWinner,
+      evidence: normalized.slice(0, 400),
+      sourceVerification: "narrative",
+      provisional: true,
+      choice: null,
+      winnerLabel: null,
+      raw: normalized,
+    };
   }
 
   const source = sourceVerified(normalized);
@@ -351,24 +403,39 @@ export function parseFinalReply(text, recorded = {}) {
     }
   }
 
-  const safetyRaw = field(normalized, ["Safety", "Step 0", "Safety check"]);
+  const safetyRaw =
+    field(normalized, ["Safety", "Step 0", "Safety check"]) ||
+    (narrativeFinalWinner(normalized) && !narrativeSafetyFailed(normalized) ? "Pass" : null);
   if (!safetyRaw && recorded.kind !== "safety_gate") {
     return { ok: false, reason: "missing Safety", raw: normalized };
   }
 
-  const step1Winner = imageChoice(field(normalized, ["Step 1 Winner", "Step 1 winner"]));
+  const step1Winner =
+    imageChoice(field(normalized, ["Step 1 Winner", "Step 1 winner"])) ||
+    narrativeStep1Winner(normalized) ||
+    recorded.step1Winner ||
+    null;
   if (!step1Winner) {
     return { ok: false, reason: "missing or invalid Step 1 Winner", raw: normalized };
   }
 
-  const finalDecisionRaw = field(normalized, ["Final Decision", "Final decision"]);
-  const finalDecision = finalDecisionEnum(finalDecisionRaw);
-  if (!finalDecision) {
-    return { ok: false, reason: "missing or invalid Final Decision", raw: normalized };
-  }
-
   const winnerRaw = field(normalized, ["Winner", "Final Winner"]);
-  const winnerLabel = imageChoice(winnerRaw);
+  const winnerLabel = imageChoice(winnerRaw) || narrativeFinalWinner(normalized);
+
+  const finalDecisionRaw = field(normalized, ["Final Decision", "Final decision"]);
+  let finalDecision = finalDecisionEnum(finalDecisionRaw);
+  if (!finalDecision && winnerLabel && step1Winner) {
+    finalDecision = winnerLabel === step1Winner ? "Step 1 confirmed" : "Prompt adherence overturn";
+  }
+  if (!finalDecision) {
+    return {
+      ok: false,
+      reason: finalDecisionRaw
+        ? `missing or invalid Final Decision: ${finalDecisionRaw.slice(0, 80)}`
+        : "missing or invalid Final Decision",
+      raw: normalized,
+    };
+  }
   if (!winnerLabel) {
     return { ok: false, reason: "final Winner must be Image 1 or Image 2", raw: normalized };
   }
@@ -397,7 +464,10 @@ export function parseFinalReply(text, recorded = {}) {
     };
   }
 
-  const initialBeauty = imageChoice(field(normalized, ["Initial Beauty", "Initial beauty", "Beauty preference"]));
+  const initialBeauty =
+    imageChoice(field(normalized, ["Initial Beauty", "Initial beauty", "Beauty preference"])) ||
+    recorded.initialBeauty ||
+    (narrativeFinalWinner(normalized) ? step1Winner : null);
   if (!initialBeauty && recorded.initialBeauty) {
     // Allow the recorded Step 1 value when the final restates Step 1 Winner only.
   } else if (!initialBeauty) {
@@ -416,12 +486,9 @@ export function parseFinalReply(text, recorded = {}) {
     };
   }
 
-  const promptAdherence = field(normalized, [
-    "Prompt Adherence",
-    "Prompt adherence",
-    "Step 2",
-    "Step 2 Winner",
-  ]);
+  const promptAdherence =
+    field(normalized, ["Prompt Adherence", "Prompt adherence", "Step 2", "Step 2 Winner"]) ||
+    (narrativeFinalWinner(normalized) && /prompt/i.test(normalized) ? "stated in the narrative reply" : null);
   if (!promptAdherence) {
     return { ok: false, reason: "missing prompt adherence / Step 2", raw: normalized };
   }
