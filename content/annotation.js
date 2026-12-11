@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.84";
+  const BUILD = "0.2.85";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -910,6 +910,7 @@
       imageA,
       imageB,
       fingerprint: taskFingerprint(),
+      taskNumber: readTaskNumber(),
       progress,
       progressCompleted: progress?.completed ?? null,
       progressCurrent: progress?.current ?? null,

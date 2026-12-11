@@ -5,12 +5,14 @@ import {
   TURN1_TEMPLATE,
   buildTurn1Message,
   buildTurn2Message,
+  composeTurn1Message,
   turn1LeaksBrief,
   planTurn1Attachments,
   verifyAttachmentOrder,
+  zipFilenameForTask,
 } from "../shared/visual-messages.js";
 import { parseStep1Reply, parseFinalReply } from "../shared/visual-parse.js";
-import { prepareCandidateCopies, runTwoTurnEvaluation, shouldFallbackToLegacy } from "../shared/visual-workflow.js";
+import { prepareCandidateCopies, packImagesZip, runTwoTurnEvaluation, shouldFallbackToLegacy } from "../shared/visual-workflow.js";
 import { buildTaskFingerprint } from "../shared/visual-fingerprint.js";
 import { transition, createTaskRecord, TASK_STATES } from "../shared/visual-state.js";
 import {
@@ -158,6 +160,17 @@ test("Turn 1 template does not leak prompt, translation, hints, or references", 
     referenceFilenames: ["reference-1.png"],
   });
   assert.equal(leak.leaked, false);
+  const headed = composeTurn1Message({
+    taskNumber: capture.taskNumber,
+    zipFilename: zipFilenameForTask("images", capture.taskNumber),
+    members: ["image-A.png", "image-B.png"],
+  });
+  assert.equal(headed.startsWith(`${capture.taskNumber}\n`), true);
+  assert.equal(headed.includes(capture.originalPrompt), false);
+  assert.equal(
+    turn1LeaksBrief(headed, { ...capture, referenceFilenames: ["reference-1.png"] }).leaked,
+    false
+  );
 });
 
 test("Turn 2 includes exact prompt, translation, hints, and reference names", () => {
@@ -185,6 +198,30 @@ test("absent optional Turn 2 blocks are omitted", () => {
   assert.equal(message.includes("Translation (if supplied):"), false);
   assert.equal(message.includes("Contextual hints"), false);
   assert.equal(message.startsWith("Original prompt:\nplain prompt"), true);
+});
+
+test("image pair and references pack into separate ZIP files with original bytes", () => {
+  const capture = captureFixture();
+  const copies = prepareCandidateCopies(capture);
+  const pair = packImagesZip([copies.imageA, copies.imageB], zipFilenameForTask("images", capture.taskNumber));
+  const refs = packImagesZip(
+    capture.references.map((ref, index) => ({ ...ref, filename: `reference-${index + 1}.png` })),
+    zipFilenameForTask("references", capture.taskNumber)
+  );
+  assert.equal(pair.ok, true);
+  assert.equal(refs.ok, true);
+  assert.match(pair.filename, /images\.zip$/);
+  assert.match(refs.filename, /references\.zip$/);
+  assert.deepEqual(pair.members, [copies.imageA.filename, copies.imageB.filename]);
+  assert.equal(pair.members.some((name) => /reference/i.test(name)), false);
+  const pairText = Buffer.from(pair.bytes).toString("latin1");
+  const refText = Buffer.from(refs.bytes).toString("latin1");
+  assert.equal(pairText.includes("image-A"), true);
+  assert.equal(pairText.includes("image-B"), true);
+  assert.equal(pairText.includes("reference-1"), false);
+  assert.equal(refText.includes("reference-1"), true);
+  assert.equal(pairText.includes(Buffer.from(capture.imageA.bytes).toString("latin1")), true);
+  assert.equal(pairText.includes(Buffer.from(capture.imageB.bytes).toString("latin1")), true);
 });
 
 test("safety gate short-circuits without treating Step 1 as a normal final", () => {
@@ -306,14 +343,18 @@ test("workflow runner completes two turns without submission", async () => {
   assert.equal(result.record.taskNumber, "Training:3");
   assert.equal(adapter.submitted, false);
   assert.equal(adapter.sends[0].turn, 1);
-  assert.equal(adapter.sends[0].attachments.length, 2);
-  assert.match(adapter.sends[0].attachments[0].filename, /^image-A\./);
-  assert.match(adapter.sends[0].attachments[1].filename, /^image-B\./);
-  assert.equal(adapter.sends[0].text, TURN1_TEMPLATE);
+  assert.equal(adapter.sends[0].attachments.length, 1);
+  assert.match(adapter.sends[0].attachments[0].filename, /images\.zip$/);
+  assert.equal(adapter.sends[0].attachments[0].mime, "application/zip");
+  assert.deepEqual(adapter.sends[0].attachments[0].members, ["image-A.png", "image-B.png"]);
+  assert.equal(adapter.sends[0].text.startsWith("Training:3\n"), true);
+  assert.equal(adapter.sends[0].text.includes(TURN1_TEMPLATE), true);
   assert.equal(adapter.sends[0].text.includes("café"), false);
   assert.equal(adapter.sends[1].turn, 2);
   assert.equal(adapter.sends[1].attachments.length, 1);
-  assert.match(adapter.sends[1].attachments[0].filename, /^reference-1\./);
+  assert.match(adapter.sends[1].attachments[0].filename, /references\.zip$/);
+  assert.deepEqual(adapter.sends[1].attachments[0].members, ["reference-1.png"]);
+  assert.equal(adapter.sends[1].text.startsWith("Training:3\n"), true);
   assert.equal(adapter.sends[1].text.includes("A café at dusk — 雨\nwith lanterns"), true);
   assert.equal(result.choice, "A");
   assert.equal(result.record.state, TASK_STATES.AWAITING_EXISTING_SUBMISSION);
@@ -353,6 +394,7 @@ test("task number change keeps the saved pair with its own prompt", async () => 
   assert.match(result.reason, /task number changed/);
   assert.equal(adapter.sends.length, 1);
   assert.equal(adapter.sends[0].text.includes("café"), false);
+  assert.equal(adapter.sends[0].text.startsWith("Training:3\n"), true);
 });
 
 test("fingerprint change mid-task requires reconciliation", async () => {
@@ -417,7 +459,7 @@ test("legacy fallback is explicit, logged by callers, and not prompt-blind", () 
     imageInput: "links",
     allowLegacyFallback: true,
   });
-  assert.equal(links.fallback, true);
+  assert.equal(links.fallback, false);
   const blocked = shouldFallbackToLegacy({
     remainingMs: 90_000,
     remainingKnown: true,

@@ -10,9 +10,47 @@ export function buildTurn1Message() {
   return TURN1_TEMPLATE;
 }
 
+/** Put the website task number on the first line of a ChatGPT message. */
+export function withTaskNumber(taskNumber, message) {
+  const number = String(taskNumber || "").trim();
+  const body = String(message || "");
+  if (!number) return body;
+  if (body === number || body.startsWith(`${number}\n`)) return body;
+  return `${number}\n\n${body}`;
+}
+
+export function zipFilenameForTask(kind, taskNumber) {
+  const safe =
+    String(taskNumber || "task")
+      .replace(/[^\w.-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "task";
+  return `task-${safe}-${kind}.zip`;
+}
+
+export function composeTurn1Message({ taskNumber, zipFilename, members } = {}) {
+  const names = (members || []).filter(Boolean);
+  const list = names.map((name) => `- ${name}`).join("\n");
+  const zipLine = zipFilename
+    ? `The attached ${zipFilename} contains the image pair in this order (use by filename):\n${list}\n\n`
+    : "";
+  return withTaskNumber(taskNumber, `${zipLine}${TURN1_TEMPLATE}`);
+}
+
+export function composeTurn2Message(fields = {}) {
+  const message = buildTurn2Message(fields);
+  const names = (fields.referenceFilenames || []).filter(Boolean);
+  const zipLine =
+    fields.zipFilename && names.length
+      ? `The attached ${fields.zipFilename} contains the reference images in this order (use by filename):\n${names
+          .map((name) => `- ${name}`)
+          .join("\n")}\n\n`
+      : "";
+  return withTaskNumber(fields.taskNumber, `${zipLine}${message}`);
+}
+
 export function turn1LeaksBrief(message, capture = {}) {
   const text = String(message || "");
-  if (text !== TURN1_TEMPLATE) return { leaked: true, reason: "Turn 1 message is not the exact template" };
+  if (!text.includes(TURN1_TEMPLATE)) return { leaked: true, reason: "Turn 1 message is not the exact template" };
   const secrets = [
     capture.originalPrompt,
     capture.translation,

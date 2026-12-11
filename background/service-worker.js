@@ -59,6 +59,7 @@ import {
   normalizePrompt,
 } from "../shared/history.js";
 import { runTwoTurnEvaluation, shouldFallbackToLegacy } from "../shared/visual-workflow.js";
+import { withTaskNumber } from "../shared/visual-messages.js";
 import { buildTaskFingerprint } from "../shared/visual-fingerprint.js";
 import { base64ToBytes as visualBase64ToBytes } from "../shared/visual-bytes.js";
 import { TASK_STATES } from "../shared/visual-state.js";
@@ -78,6 +79,7 @@ const state = {
   imageInput: DEFAULT_IMAGE_INPUT,
   workflow: DEFAULT_WORKFLOW,
   allowLegacyFallback: true,
+  lastVisualTaskNumber: "",
   githubToken: "",
   running: false,
   phase: "idle",
@@ -663,10 +665,12 @@ async function handleStageModalIfPresent(annId, gptId = state.chatgptTabId) {
       setPhase("paste", "Pasting stage-update modal into ChatGPT…");
       await showTabForPhase("paste");
       // Do not append EVALUATION ONLY — this is stage guidance, not an image pair.
-      const body =
+      const body = withTaskNumber(
+        page.taskNumber || state.lastVisualTaskNumber,
         `[Training stage update from annotation site]\n\n${modalText}\n\n` +
-        `(Acknowledge this stage change briefly. Use it as context for the next tasks; ` +
-        `do not invent Winner/Confidence until the next image pair is provided.)`;
+          `(Acknowledge this stage change briefly. Use it as context for the next tasks; ` +
+          `do not invent Winner/Confidence until the next image pair is provided.)`
+      );
       try {
         await ensureChatgptReady(gptId);
         const idle = await ensureChatgptIdleForPaste(gptId, {
@@ -2898,6 +2902,7 @@ async function rememberActiveVisualTask(capture, fingerprint = "") {
   ) {
     await clearSavedVisualTask("a different task number appeared");
   }
+  state.lastVisualTaskNumber = capture.taskNumber || state.lastVisualTaskNumber || "";
   state.activeVisualTask = {
     taskNumber: capture.taskNumber || "",
     fingerprint,
@@ -3045,7 +3050,14 @@ async function sendVisualTurn(gptId, { turn, text, attachments, expectedCount })
     if (!settled?.ok) {
       return { ok: false, reason: settled?.reason || "upload did not finish" };
     }
-    if ((settled.attachmentCount ?? 0) !== attachments.length) {
+    const zipAttach = attachments.every(
+      (item) => item?.mime === "application/zip" || /\.zip$/i.test(item?.filename || "")
+    );
+    if (zipAttach) {
+      if ((settled.attachmentCount ?? 0) < 1) {
+        return { ok: false, reason: "ZIP attachment did not finish" };
+      }
+    } else if ((settled.attachmentCount ?? 0) !== attachments.length) {
       return {
         ok: false,
         reason: `attachment count ${settled.attachmentCount} does not match expected ${attachments.length}`,
@@ -3073,6 +3085,13 @@ async function sendVisualTurn(gptId, { turn, text, attachments, expectedCount })
     if (action === "stop") throw new Error("Stopped by user");
   }
 
+  const names = await sendToTab(gptId, "CHATGPT_ATTACHMENT_LIST", undefined, {
+    retries: 1,
+    timeoutMs: 8000,
+    injectTimeoutMs: 8000,
+  }).catch(() => null);
+  const attachedNames = names?.attachmentNames || [];
+
   const before = await sendToTab(gptId, "CHATGPT_MESSAGE_COUNT", undefined, {
     timeoutMs: 15000,
     injectTimeoutMs: 20000,
@@ -3089,18 +3108,12 @@ async function sendVisualTurn(gptId, { turn, text, attachments, expectedCount })
     timeoutMs: 8000,
     injectTimeoutMs: 8000,
   }).catch(() => null);
-  const names = await sendToTab(gptId, "CHATGPT_ATTACHMENT_LIST", undefined, {
-    retries: 1,
-    timeoutMs: 8000,
-    injectTimeoutMs: 8000,
-  }).catch(() => null);
-
   return {
     ok: true,
     previousCount: before?.messageCount ?? 0,
     conversationId: conv?.conversationId || null,
     attachmentCount: expectedCount ?? attachments.length,
-    attachmentNames: names?.attachmentNames || [],
+    attachmentNames: attachedNames,
     messageId: `${turn}-${Date.now()}`,
   };
 }
@@ -3186,7 +3199,6 @@ async function evaluateVisualTwoTurn(annId, gptId, extract) {
     return { fallback: true, reason: fallback.reason, promptBlind: false };
   }
 
-  let conversationStarted = false;
   const adapter = {
     log,
     persist: saveVisualTaskRecord,
@@ -3220,25 +3232,10 @@ async function evaluateVisualTwoTurn(annId, gptId, extract) {
       return conv?.conversationId || null;
     },
     ensureConversation: async (record) => {
-      if (record?.conversationId) {
-        const now = await adapter.currentConversationId();
-        if (now && now !== record.conversationId && record.state !== TASK_STATES.CAPTURED) {
-          return { conversationId: now };
-        }
-        return { conversationId: record.conversationId };
-      }
-      if (!conversationStarted && (!record || record.state === TASK_STATES.CAPTURED)) {
-        const fresh = await sendToTab(gptId, "CHATGPT_NEW_CHAT", undefined, {
-          retries: 1,
-          timeoutMs: 15000,
-          injectTimeoutMs: 8000,
-        }).catch(() => null);
-        conversationStarted = true;
-        if (fresh?.started) log("Started a fresh ChatGPT conversation for this task");
-        else log("Fresh chat unavailable — isolating this task in the current conversation");
-        return { conversationId: fresh?.conversationId || (await adapter.currentConversationId()) };
-      }
-      return { conversationId: await adapter.currentConversationId() };
+      if (record?.conversationId) return { conversationId: record.conversationId };
+      const conversationId = await adapter.currentConversationId();
+      log("Using the existing ChatGPT conversation for this task");
+      return { conversationId };
     },
     sendTurn: async (payload) => {
       const sent = await sendVisualTurn(gptId, payload);
@@ -3478,21 +3475,24 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
   );
   await showTabForPhase("paste");
 
+  const taskNumber = extract.taskNumber || state.lastVisualTaskNumber || "";
+  if (taskNumber) state.lastVisualTaskNumber = taskNumber;
+  const taskPrompt = withTaskNumber(taskNumber, withEvalSuffix(extract.prompt));
   const paste = useLinks
     ? await pastePromptAndImageLinks(
         gptId,
-        withEvalSuffix(extract.prompt),
+        taskPrompt,
         linkItems
       )
     : useZip
       ? await pastePromptAndZip(
           gptId,
-          withEvalSuffix(extract.prompt),
+          taskPrompt,
           zipFile
         )
       : await pastePromptAndImages(
           gptId,
-          withEvalSuffix(extract.prompt),
+          taskPrompt,
           images
         );
   if (!paste?.ok) {
@@ -4240,13 +4240,15 @@ async function nudgeChatgptForAnswer(gptId, { previousCount = 0, instruction = n
     state.taskType === TASK_TYPES.VISUAL
       ? `Winner: Image 1\nor\nWinner: Image 2\nConfidence: High  (or Extra High / Medium / Low / Extra Low)\nNever answer Tie.`
       : `Winner: Image 1  (or Image 2 / Image A / Image B / Tie)\nConfidence: High  (or Extra High / Medium / Low / Extra Low)`;
-  const body =
+  const body = withTaskNumber(
+    state.activeVisualTask?.taskNumber || state.lastVisualTaskNumber,
     instruction ||
-    withEvalSuffix(
-      `Please answer the LATEST attached images/task only. Ignore prior training-feedback discussion.\n\n` +
-        `Start your reply with exactly these two lines:\n` +
-        winnerLine
-    );
+      withEvalSuffix(
+        `Please answer the LATEST attached images/task only. Ignore prior training-feedback discussion.\n\n` +
+          `Start your reply with exactly these two lines:\n` +
+          winnerLine
+      )
+  );
 
   const paste = await sendToTab(
     gptId,
@@ -4312,9 +4314,11 @@ async function pasteFeedbackToChatgpt(gptId, feedbackText, { waitReply = true } 
   const text = String(feedbackText || "").trim();
   if (!text) return { ok: false, reason: "empty feedback" };
 
-  const body =
+  const body = withTaskNumber(
+    state.activeVisualTask?.taskNumber || state.lastVisualTaskNumber,
     `[Training feedback from annotation site]\n\n${text}\n\n` +
-    `(Acknowledge briefly. Do NOT output Winner/Confidence here — wait for the next image pair.)`;
+      `(Acknowledge briefly. Do NOT output Winner/Confidence here — wait for the next image pair.)`
+  );
 
   assertRunning();
   setPhase("paste", "Pasting training feedback into ChatGPT…");

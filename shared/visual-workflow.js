@@ -6,12 +6,9 @@
 import { buildTaskFingerprint, fingerprintsMatch } from "./visual-fingerprint.js";
 import { verifyCandidateMapping } from "./visual-capture.js";
 import {
-  buildTurn1Message,
-  buildTurn2Message,
   turn1LeaksBrief,
   planTurn1Attachments,
   planTurn2Attachments,
-  verifyAttachmentOrder,
 } from "./visual-messages.js";
 import { parseStep1Reply, parseFinalReply } from "./visual-parse.js";
 import {
@@ -22,8 +19,10 @@ import {
   alreadySent,
   recordSend,
 } from "./visual-state.js";
-import { renamedCopy, extensionForMime, bytesEqual, base64ToBytes } from "./visual-bytes.js";
+import { renamedCopy, extensionForMime, bytesEqual, base64ToBytes, bytesToBase64 } from "./visual-bytes.js";
 import { TWO_TURN_MIN_REMAINING_MS } from "./constants.js";
+import { buildZipStore } from "./zip.js";
+import { composeTurn1Message, composeTurn2Message, zipFilenameForTask } from "./visual-messages.js";
 
 function bytesOf(image) {
   if (image?.bytes instanceof Uint8Array) return image.bytes;
@@ -42,9 +41,6 @@ export function shouldFallbackToLegacy({
     if (attachmentSupported === false) {
       return { fallback: false, blocked: true, reason: "direct file attachment unsupported" };
     }
-    if (imageInput === "links") {
-      return { fallback: false, blocked: true, reason: "links transport cannot attach original files" };
-    }
     return { fallback: false };
   }
   if (attachmentSupported === false) {
@@ -54,13 +50,7 @@ export function shouldFallbackToLegacy({
       promptBlind: false,
     };
   }
-  if (imageInput === "links") {
-    return {
-      fallback: true,
-      reason: "Links mode pastes URLs and does not attach original image files",
-      promptBlind: false,
-    };
-  }
+  void imageInput;
   if (remainingKnown && Number.isFinite(remainingMs) && remainingMs < TWO_TURN_MIN_REMAINING_MS) {
     return {
       fallback: true,
@@ -69,6 +59,26 @@ export function shouldFallbackToLegacy({
     };
   }
   return { fallback: false };
+}
+
+export function packImagesZip(images, filename) {
+  const entries = (images || []).map((img) => ({
+    name: img.filename,
+    data: img.bytes instanceof Uint8Array ? img.bytes : base64ToBytes(img.base64),
+  }));
+  if (!entries.length || entries.some((entry) => !entry.data?.length)) {
+    return { ok: false, reason: `cannot pack ${filename}: missing image bytes` };
+  }
+  const bytes = buildZipStore(entries);
+  return {
+    ok: true,
+    filename,
+    mime: "application/zip",
+    bytes,
+    base64: bytesToBase64(bytes),
+    members: entries.map((entry) => entry.name),
+    role: "zip",
+  };
 }
 
 export function prepareCandidateCopies(capture) {
@@ -220,31 +230,44 @@ export async function runTwoTurnEvaluation(adapter, capture, options = {}) {
   if (record.state === TASK_STATES.CAPTURED || (record.state === TASK_STATES.TURN1_SENT && !record.rawResponses?.turn1)) {
     const planned = planTurn1Attachments(copies.imageA, copies.imageB);
     if (!planned.ok) return { ok: false, reason: planned.reason, submitted: false, events };
-    const message = buildTurn1Message();
+    const pairZip = packImagesZip(
+      planned.attachments,
+      zipFilenameForTask("images", capture.taskNumber)
+    );
+    if (!pairZip.ok) return { ok: false, reason: pairZip.reason, submitted: false, events };
+    if (pairZip.members.some((name) => /reference/i.test(name))) {
+      return { ok: false, reason: "image-pair ZIP must not include reference images", submitted: false, events };
+    }
+    const message = composeTurn1Message({
+      taskNumber: capture.taskNumber,
+      zipFilename: pairZip.filename,
+      members: pairZip.members,
+    });
     const leak = turn1LeaksBrief(message, {
       ...capture,
       referenceFilenames: references.map((r) => r.filename),
     });
     if (leak.leaked) return { ok: false, reason: leak.reason, submitted: false, events };
+    if (capture.taskNumber && !message.startsWith(String(capture.taskNumber))) {
+      return { ok: false, reason: "Turn 1 message must start with the task number", submitted: false, events };
+    }
 
     if (!alreadySent(record, "turn1")) {
       const sent = await adapter.sendTurn({
         turn: 1,
         text: message,
-        attachments: planned.attachments,
+        attachments: [pairZip],
         conversationId: record.conversationId,
-        expectedCount: 2,
+        expectedCount: 1,
       });
       if (!sent?.ok) {
         return { ok: false, reason: sent?.reason || "Turn 1 send failed", submitted: false, events };
       }
-      const order = verifyAttachmentOrder(
-        planned.attachments.map((a) => a.filename),
-        sent.attachmentNames || []
-      );
-      if (!order.ok) return { ok: false, reason: order.reason, submitted: false, events };
-      if (sent.attachmentCount != null && sent.attachmentCount !== 2) {
-        return { ok: false, reason: "Turn 1 must attach exactly image-A then image-B", submitted: false, events };
+      if ((sent.attachmentNames || []).some((name) => /reference/i.test(name))) {
+        return { ok: false, reason: "Turn 1 attached reference images", submitted: false, events };
+      }
+      if (sent.attachmentCount != null && sent.attachmentCount < 1) {
+        return { ok: false, reason: "Turn 1 must attach the image-pair ZIP", submitted: false, events };
       }
       record = recordSend(record, "turn1", { messageId: sent.messageId || null });
       record.conversationId = sent.conversationId || record.conversationId;
@@ -303,21 +326,33 @@ export async function runTwoTurnEvaluation(adapter, capture, options = {}) {
     const match = await assertSameTask("Turn 2");
     if (!match.ok) return { ...match, record, submitted: false, events };
 
-    const message = buildTurn2Message({
+    const planned = planTurn2Attachments(references);
+    const referenceZip = planned.attachments.length
+      ? packImagesZip(planned.attachments, zipFilenameForTask("references", capture.taskNumber))
+      : null;
+    if (referenceZip && !referenceZip.ok) {
+      return { ok: false, reason: referenceZip.reason, submitted: false, events };
+    }
+    const message = composeTurn2Message({
       originalPrompt: capture.originalPrompt,
       translation: capture.translation,
       hints: capture.hints,
       referenceFilenames: references.map((r) => r.filename),
+      taskNumber: capture.taskNumber,
+      zipFilename: referenceZip?.filename,
     });
-    const planned = planTurn2Attachments(references);
+    if (capture.taskNumber && !message.startsWith(String(capture.taskNumber))) {
+      return { ok: false, reason: "Turn 2 message must start with the task number", submitted: false, events };
+    }
+    const turn2Attachments = referenceZip ? [referenceZip] : [];
 
     if (!alreadySent(record, "turn2")) {
       const sent = await adapter.sendTurn({
         turn: 2,
         text: message,
-        attachments: planned.attachments,
+        attachments: turn2Attachments,
         conversationId: record.conversationId,
-        expectedCount: planned.attachments.length,
+        expectedCount: turn2Attachments.length,
       });
       if (!sent?.ok) {
         return { ok: false, reason: sent?.reason || "Turn 2 send failed", submitted: false, events };

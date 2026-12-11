@@ -20,12 +20,12 @@ Switch in the side panel (also auto-detected from the open annotation page):
 
 Side-panel **Flow** setting:
 
-- **Two-turn** (`two_turn_direct_images`, recommended): capture original bytes locally, attach image-A then image-B for a prompt-blind Step 1 turn, then send the original prompt, translation, hints, and reference images in the same conversation for Steps 2 and 3. A decisive safety-gate reply can finish without Turn 2. Selection and submit still follow the existing Step / Half / Auto controls.
+- **Two-turn** (`two_turn_direct_images`, recommended): stay in the existing ChatGPT conversation. Turn 1 attaches one ZIP with image-A then image-B and starts the message with the website task number. Turn 2 attaches a second ZIP with the reference images, when any exist, and again starts with that task number, then the original prompt, translation, and hints. A decisive safety-gate reply can finish without Turn 2. Selection and submit still follow the existing Step / Half / Auto controls.
 - **Legacy**: the previous single-turn ZIP, Files, or Links paste. This path is not prompt-blind.
 
-**Allow logged legacy fallback** may switch a two-turn task to the single-turn path when remaining time is under 4 minutes, file attachment is unavailable, or Links mode cannot attach original files. The fallback is logged and is not described as prompt-blind.
+**Allow logged legacy fallback** may switch a two-turn task to the single-turn path when remaining time is under 4 minutes or file attachment is unavailable. The fallback is logged and is not described as prompt-blind.
 
-Each Visual Excellence task sends two ChatGPT messages: first the image pair, then the prompt and any reference images. The extension records the website task number with that pair and prompt, and clears the saved images and prompt after submit so the next task cannot reuse them. Evaluation rules stay in the ChatGPT project, not in the extension.
+Each Visual Excellence task sends two ChatGPT messages in the current conversation: first the image-pair ZIP, then the prompt and a reference-image ZIP when references exist. Every ChatGPT message for that task starts with the website task number. The extension records that number with the pair and prompt, and clears the saved images and prompt after submit so the next task cannot reuse them. Evaluation rules stay in the ChatGPT project, not in the extension.
 
 ## Image input
 
@@ -73,7 +73,7 @@ Confidence: Low
 - Keep this side panel open during **Step** / **Half-auto** so Confirm / Retry stay available.
 - If ChatGPT’s DOM changes, paste/send selectors in `content/chatgpt.js` may need updates.
 - Two-turn mode needs original image bytes. If the page can only redraw a candidate onto a canvas, capture stops instead of sending converted pixels.
-- Direct attachment depends on ChatGPT’s file input. If that path is unavailable, use the logged legacy fallback or stop for review.
+- Two-turn ZIP upload depends on ChatGPT’s file input. If that path is unavailable, use the logged legacy fallback or stop for review.
 - Evaluation accuracy is not claimed until it is measured on unseen graded tasks.
 
 ## Rollback

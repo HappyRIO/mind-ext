@@ -144,7 +144,7 @@ export const WORKFLOW = {
 export const DEFAULT_WORKFLOW = WORKFLOW.TWO_TURN;
 
 export const WORKFLOW_LABELS = {
-  [WORKFLOW.TWO_TURN]: "Two-turn direct images",
+  [WORKFLOW.TWO_TURN]: "Two-turn ZIP",
   [WORKFLOW.LEGACY]: "Legacy single-turn",
 };
 
