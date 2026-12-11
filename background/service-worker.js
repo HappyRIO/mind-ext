@@ -4866,6 +4866,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
         return publicState();
       }
+      case MSG.CLEAR_LOG: {
+        state.logs = [];
+        emit();
+        return publicState();
+      }
       case MSG.SET_COMPLETED: {
         if (!state.running) {
           const n = Number(payload?.completed);

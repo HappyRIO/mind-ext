@@ -26,6 +26,7 @@ const els = {
   btnProbe: $("btnProbe"),
   btnHistory: $("btnHistory"),
   btnCopyLog: $("btnCopyLog"),
+  btnClearLog: $("btnClearLog"),
   allowLegacyFallback: $("allowLegacyFallback"),
   pageState: $("pageState"),
   expiredState: $("expiredState"),
@@ -316,6 +317,11 @@ els.btnProbe.addEventListener("click", async () => {
 
 els.btnHistory?.addEventListener("click", async () => {
   await send(MSG.OPEN_HISTORY);
+});
+
+els.btnClearLog?.addEventListener("click", async () => {
+  const cleared = await send(MSG.CLEAR_LOG);
+  render(cleared || (await send(MSG.GET_STATE)));
 });
 
 els.btnCopyLog.addEventListener("click", () => {
