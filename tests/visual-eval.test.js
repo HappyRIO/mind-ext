@@ -240,6 +240,20 @@ test("provisional Step 1 winner is not a final choice", () => {
   assert.equal(parsed.choice, null);
 });
 
+test("Beauty Gap accepts nearby wording and a value on the next line", () => {
+  const nextLine = parseStep1Reply(STEP1.replace("Beauty Gap: slightly more beautiful", "Beauty Gap:\nslightly more beautiful"));
+  assert.equal(nextLine.ok, true, nextLine.reason);
+  assert.equal(nextLine.beautyGap, "slightly more beautiful");
+  const slight = parseStep1Reply(STEP1.replace("slightly more beautiful", "slightly better"));
+  assert.equal(slight.ok, true, slight.reason);
+  assert.equal(slight.beautyGap, "slightly more beautiful");
+  const same = parseStep1Reply(STEP1.replace("slightly more beautiful", "about the same"));
+  assert.equal(same.ok, true, same.reason);
+  const bullet = parseStep1Reply(STEP1.replace("Beauty Gap: slightly more beautiful", "- Beauty Gap: clearly more beautiful"));
+  assert.equal(bullet.ok, true, bullet.reason);
+  assert.equal(bullet.beautyGap, "clearly more beautiful");
+});
+
 test("missing or invalid fields are errors", () => {
   assert.equal(parseStep1Reply("Safety: Pass").ok, false);
   assert.equal(parseFinalReply("Winner: Image A\nFinal Decision: Step 1 confirmed", { step1Winner: "Image 1" }).ok, false);

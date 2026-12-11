@@ -33,9 +33,20 @@ function normalize(text) {
 function field(text, labels) {
   const names = Array.isArray(labels) ? labels : [labels];
   for (const label of names) {
-    const re = new RegExp(`(?:^|\\n)\\s*${label}\\s*:\\s*([^\\n]+)`, "i");
+    const re = new RegExp(
+      `(?:^|\\n)\\s*(?:[-*•]\\s*)?${label}\\s*[:\\-–—]\\s*([^\\n]*)`,
+      "i"
+    );
     const match = text.match(re);
-    if (match) return match[1].trim();
+    if (!match) continue;
+    const sameLine = match[1].trim();
+    if (sameLine) return sameLine;
+    const after = text.slice((match.index || 0) + match[0].length);
+    const next = after
+      .split("\n")
+      .map((line) => line.replace(/^\s*[-*•]\s*/, "").trim())
+      .find(Boolean);
+    if (next && !/^[A-Za-z][A-Za-z0-9 /_-]{1,40}\s*:/.test(next)) return next;
   }
   return null;
 }
@@ -69,8 +80,44 @@ function imageChoice(value) {
 }
 
 function beautyGapEnum(value) {
-  const lower = String(value || "").toLowerCase();
-  return BEAUTY_GAPS.find((gap) => lower.includes(gap)) || null;
+  const lower = String(value || "")
+    .toLowerCase()
+    .replace(/[_/]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!lower) return null;
+  const exact = BEAUTY_GAPS.find((gap) => lower.includes(gap));
+  if (exact) return exact;
+  if (
+    /\b(about the same|roughly the same|nearly the same|almost the same|essentially the same|similar|equal|negligible|no (?:meaningful |clear |real )?gap|same beauty)\b/.test(
+      lower
+    )
+  ) {
+    return "about the same";
+  }
+  if (
+    /\b(clearly|much|significantly|substantially|considerably|large|big|wide|obvious)\b/.test(lower) &&
+    /\b(beaut\w*|better|gap|difference|more|clear)\b/.test(lower)
+  ) {
+    return "clearly more beautiful";
+  }
+  if (
+    /\b(slightly|slight|small|minor|narrow|modest)\b/.test(lower) &&
+    /\b(beaut\w*|better|gap|difference|more|slight)\b/.test(lower)
+  ) {
+    return "slightly more beautiful";
+  }
+  if (/^(slight|small|minor|narrow)$/.test(lower)) return "slightly more beautiful";
+  if (/^(clear|large|big|wide)$/.test(lower)) return "clearly more beautiful";
+  if (/^(same|similar|equal|none|tie)$/.test(lower)) return "about the same";
+  return null;
+}
+
+function beautyGapField(text) {
+  const direct = field(text, ["Beauty Gap", "Beauty gap", "Beauty-Gap", "Beauty difference"]);
+  if (direct) return direct;
+  const line = String(text || "").match(/(?:^|\n)\s*(?:[-*•]\s*)?beauty\s*gap\b[^\n]*/i);
+  return line ? line[0].replace(/^[\s\S]*?beauty\s*gap\b\s*[:\-–—]?\s*/i, "").trim() || line[0] : null;
 }
 
 function finalDecisionEnum(value) {
@@ -244,10 +291,16 @@ export function parseStep1Reply(text) {
     return { ok: false, reason: "missing or invalid Initial Beauty", raw: normalized };
   }
 
-  const beautyGapRaw = field(normalized, ["Beauty Gap", "Beauty gap"]);
+  const beautyGapRaw = beautyGapField(normalized);
   const beautyGap = beautyGapEnum(beautyGapRaw);
   if (!beautyGap) {
-    return { ok: false, reason: "missing or invalid Beauty Gap", raw: normalized };
+    return {
+      ok: false,
+      reason: beautyGapRaw
+        ? `missing or invalid Beauty Gap: ${beautyGapRaw.slice(0, 120)}`
+        : "missing or invalid Beauty Gap",
+      raw: normalized,
+    };
   }
 
   const defects = blockAfter(normalized, ["Visible defects", "Visible Defects", "Defects"]);
@@ -351,10 +404,16 @@ export function parseFinalReply(text, recorded = {}) {
     return { ok: false, reason: "missing or invalid Initial Beauty", raw: normalized };
   }
 
-  const beautyGapRaw = field(normalized, ["Beauty Gap", "Beauty gap"]);
+  const beautyGapRaw = beautyGapField(normalized);
   const beautyGap = beautyGapEnum(beautyGapRaw) || recorded.beautyGap || null;
   if (!beautyGap) {
-    return { ok: false, reason: "missing or invalid Beauty Gap", raw: normalized };
+    return {
+      ok: false,
+      reason: beautyGapRaw
+        ? `missing or invalid Beauty Gap: ${beautyGapRaw.slice(0, 120)}`
+        : "missing or invalid Beauty Gap",
+      raw: normalized,
+    };
   }
 
   const promptAdherence = field(normalized, [

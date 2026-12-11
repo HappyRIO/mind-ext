@@ -294,9 +294,11 @@ export async function runTwoTurnEvaluation(adapter, capture, options = {}) {
     const parsed = parseStep1Reply(reply.text);
     record.rawResponses = { ...record.rawResponses, turn1: reply.text };
     if (!parsed.ok) {
-      record = markReconciliation(record, parsed.reason);
+      const excerpt = String(reply.text || "").replace(/\s+/g, " ").trim().slice(0, 220);
+      const reason = excerpt ? `${parsed.reason} — reply: ${excerpt}` : parsed.reason;
+      record = markReconciliation(record, reason);
       await persist(adapter, record);
-      return { ok: false, reason: parsed.reason, record, submitted: false, events, sourceAccess: parsed.sourceAccess };
+      return { ok: false, reason, record, submitted: false, events, sourceAccess: parsed.sourceAccess };
     }
     record.parsed = { ...record.parsed, step1: parsed };
     record = transition(record, TASK_STATES.STEP1_RECORDED);
@@ -384,9 +386,11 @@ export async function runTwoTurnEvaluation(adapter, capture, options = {}) {
     record.rawResponses = { ...record.rawResponses, turn2: reply.text };
     const parsed = parseFinalReply(reply.text, record.parsed?.step1 || {});
     if (!parsed.ok) {
-      record = markReconciliation(record, parsed.reason);
+      const excerpt = String(reply.text || "").replace(/\s+/g, " ").trim().slice(0, 220);
+      const reason = excerpt ? `${parsed.reason} — reply: ${excerpt}` : parsed.reason;
+      record = markReconciliation(record, reason);
       await persist(adapter, record);
-      return { ok: false, reason: parsed.reason, record, submitted: false, events };
+      return { ok: false, reason, record, submitted: false, events };
     }
     if (record.fingerprint !== identity.fingerprint) {
       record = markReconciliation(record, "final decision fingerprint mismatch");
