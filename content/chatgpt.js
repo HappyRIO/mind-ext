@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.85";
+  const BUILD = "0.2.86";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -780,15 +780,36 @@
     sel.addRange(range);
   }
 
+  function normalizeComposerText(value) {
+    return String(value || "")
+      .replace(/\u00a0/g, " ")
+      .replace(/[\u200b\u200c\u200d\ufeff]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
   function textLanded(composer, text) {
     const current = composerText(composer);
     const trimmed = String(text || "").trim();
     const needle = trimmed.slice(0, 24);
     // Long rubrics must mostly arrive. A 20-char stub used to look like success.
     const needed = Math.min(trimmed.length, Math.max(20, Math.floor(trimmed.length * 0.6)));
+    if (current.length >= needed && (!needle || current.includes(needle))) {
+      return { length: current.length, ok: true };
+    }
+    // ChatGPT rewrites newlines and list spacing, so the raw prefix can differ
+    // even when the full message is in the composer.
+    const have = normalizeComposerText(current);
+    const want = normalizeComposerText(trimmed);
+    const head = want.slice(0, 32);
+    const tail = want.slice(-32);
+    const longEnough = have.length >= Math.floor(want.length * 0.6);
+    const hasHead = !head || have.includes(head);
+    const hasTail = !tail || have.includes(tail);
+    const mostlyComplete = have.length >= Math.floor(want.length * 0.85);
     return {
       length: current.length,
-      ok: current.length >= needed && (!needle || current.includes(needle)),
+      ok: longEnough && hasHead && (hasTail || mostlyComplete),
     };
   }
 
@@ -873,7 +894,10 @@
     await sleep(180);
     let landed = textLanded(composer, text);
     if (!landed.ok) {
-      insertTextViaPaste(composer, text);
+      const alreadyMostlyThere =
+        normalizeComposerText(composerText(composer)).length >=
+        Math.floor(normalizeComposerText(text).length * 0.85);
+      if (!alreadyMostlyThere) insertTextViaPaste(composer, text);
       await sleep(220);
       landed = textLanded(composer, text);
     }
