@@ -26,6 +26,7 @@ const els = {
   btnProbe: $("btnProbe"),
   btnHistory: $("btnHistory"),
   btnCopyLog: $("btnCopyLog"),
+  allowLegacyFallback: $("allowLegacyFallback"),
   pageState: $("pageState"),
   expiredState: $("expiredState"),
   timerState: $("timerState"),
@@ -190,6 +191,15 @@ function render(state) {
     input.disabled = Boolean(state.running);
   });
 
+  document.querySelectorAll('input[name="workflow"]').forEach((input) => {
+    input.checked = input.value === (state.workflow || "two_turn_direct_images");
+    input.disabled = Boolean(state.running);
+  });
+  if (els.allowLegacyFallback) {
+    els.allowLegacyFallback.checked = state.allowLegacyFallback !== false;
+    els.allowLegacyFallback.disabled = Boolean(state.running);
+  }
+
   const phase = state.phase || "idle";
   const status = state.status || "";
   els.phase.textContent = phase;
@@ -211,6 +221,7 @@ function render(state) {
     status && status !== phase ? status : null,
     !state.running && taskLabel ? taskLabel : null,
     !state.running && imageLabel ? imageLabel : null,
+    !state.running && state.workflowLabel ? state.workflowLabel : null,
   ].filter(Boolean);
   els.liveLine.textContent = liveBits.join(" · ");
   els.liveLine.classList.toggle("running", Boolean(state.running));
@@ -251,7 +262,9 @@ function render(state) {
       detail.choiceLabel || formatChoice(detail.choice, taskType);
     const labels = {
       paste:
-        state.imageInput === "links"
+        detail.turn
+          ? `Turn ${detail.turn} ready in ChatGPT. Confirm to send (or Retry).`
+          : state.imageInput === "links"
           ? "Image links + prompt ready in ChatGPT. Confirm to send (or Retry)."
           : state.imageInput === "zip"
             ? "task.zip + prompt ready in ChatGPT. Confirm to send (or Retry)."
@@ -327,6 +340,21 @@ document.querySelectorAll('input[name="taskType"]').forEach((input) => {
     const res = await send(MSG.SET_TASK_TYPE, { taskType: input.value });
     render(res || (await send(MSG.GET_STATE)));
   });
+});
+
+document.querySelectorAll('input[name="workflow"]').forEach((input) => {
+  input.addEventListener("change", async () => {
+    if (!input.checked) return;
+    const res = await send(MSG.SET_WORKFLOW, { workflow: input.value });
+    render(res || (await send(MSG.GET_STATE)));
+  });
+});
+
+els.allowLegacyFallback?.addEventListener("change", async () => {
+  const res = await send(MSG.SET_LEGACY_FALLBACK, {
+    allowLegacyFallback: Boolean(els.allowLegacyFallback.checked),
+  });
+  render(res || (await send(MSG.GET_STATE)));
 });
 
 document.querySelectorAll('input[name="imageInput"]').forEach((input) => {

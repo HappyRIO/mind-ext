@@ -194,6 +194,21 @@ button.probe-icon:disabled {
   opacity: 0.55;
 }
 
+.fallback-toggle {
+  justify-content: flex-start;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  padding: 6px 8px;
+}
+
+.fallback-toggle input {
+  position: static;
+  opacity: 1;
+  pointer-events: auto;
+}
+
 .mission {
   flex: 0 0 auto;
   display: flex;

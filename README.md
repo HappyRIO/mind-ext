@@ -16,6 +16,17 @@ Switch in the side panel (also auto-detected from the open annotation page):
 - **SBS response** (`sbs_editing_v3`): workbench with reference thumbs + **Image 1 is better** / **Image 2 is better** (`#pick0` / `#pick1`).
 - **Visual Excellence** (`sbs_general_pr_metareranker…`): `.task-root` with `#prompt-display` (TRANSLATION + ORIGINAL) and radios `selected_image=image_1|image_2` on Generated image 1 and 2. Paste is site prompt + images only — keep the evaluation rules in the ChatGPT project chat. No tie. An instructions gate (“I have read the instructions…”) is accepted automatically.
 
+## Visual Excellence workflow
+
+Side-panel **Flow** setting:
+
+- **Two-turn** (`two_turn_direct_images`, recommended): capture original bytes locally, attach image-A then image-B for a prompt-blind Step 1 turn, then send the original prompt, translation, hints, and reference images in the same conversation for Steps 2 and 3. A decisive safety-gate reply can finish without Turn 2. Selection and submit still follow the existing Step / Half / Auto controls.
+- **Legacy**: the previous single-turn ZIP, Files, or Links paste. This path is not prompt-blind.
+
+**Allow logged legacy fallback** may switch a two-turn task to the single-turn path when remaining time is under 4 minutes, file attachment is unavailable, or Links mode cannot attach original files. The fallback is logged and is not described as prompt-blind.
+
+Each Visual Excellence task sends two ChatGPT messages: first the image pair, then the prompt and any reference images. The extension records the website task number with that pair and prompt, and clears the saved images and prompt after submit so the next task cannot reuse them. Evaluation rules stay in the ChatGPT project, not in the extension.
+
 ## Image input
 
 Side-panel switch (persisted):
@@ -61,3 +72,12 @@ Confidence: Low
 - The official ChatGPT Side Panel extension cannot be automated by another extension; this tool uses a normal **chatgpt.com** tab instead.
 - Keep this side panel open during **Step** / **Half-auto** so Confirm / Retry stay available.
 - If ChatGPT’s DOM changes, paste/send selectors in `content/chatgpt.js` may need updates.
+- Two-turn mode needs original image bytes. If the page can only redraw a candidate onto a canvas, capture stops instead of sending converted pixels.
+- Direct attachment depends on ChatGPT’s file input. If that path is unavailable, use the logged legacy fallback or stop for review.
+- Evaluation accuracy is not claimed until it is measured on unseen graded tasks.
+
+## Rollback
+
+1. Set **Flow** to **Legacy** to restore the previous single-turn ZIP/Files/Links behavior without removing the new code.
+2. To undo the change entirely, restore the previous extension files and reload the unpacked extension.
+3. Reload the ChatGPT tab once after switching versions so the content script matches the service worker.

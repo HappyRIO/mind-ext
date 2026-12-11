@@ -2,7 +2,7 @@
   // Always (re)bind: after "Reload extension" the old listener is orphaned even
   // when BUILD is unchanged, so a same-BUILD early return left no listener.
   // The previous handler is removed below before the new one is added.
-  const BUILD = "0.2.74";
+  const BUILD = "0.2.84";
   window.__mindriftChatgptBuild = BUILD;
   window.__mindriftChatgptInjected = true;
 
@@ -998,6 +998,103 @@
     };
   }
 
+  function conversationIdentity() {
+    const href = location.href || "";
+    const match = href.match(/\/c\/([a-zA-Z0-9-]+)/);
+    return {
+      href,
+      conversationId: match ? match[1] : href,
+      project: /\/g\//.test(href),
+    };
+  }
+
+  function listAttachmentNames() {
+    const form = findComposerForm();
+    const dedicated =
+      document.querySelector("[data-composer-attachments]") ||
+      form?.querySelector("[data-composer-attachments]") ||
+      form?.querySelector("[data-visible-attachments]") ||
+      document.querySelector("[data-visible-attachments]");
+    const root = dedicated || form;
+    if (!root) return [];
+    const tiles = [
+      ...root.querySelectorAll("[data-attachment], [data-testid*='attachment' i]"),
+    ];
+    const nodes = tiles.length ? tiles : [...root.querySelectorAll("img")].filter(isLikelyAttachmentImage);
+    return nodes.map((el) => {
+      const img = el.matches?.("img") ? el : el.querySelector?.("img");
+      return (
+        el.getAttribute?.("aria-label") ||
+        el.getAttribute?.("title") ||
+        img?.getAttribute("alt") ||
+        img?.getAttribute("aria-label") ||
+        (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80) ||
+        ""
+      );
+    });
+  }
+
+  async function waitForUploadsSettled(expectedCount, timeoutMs = 45000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const count = attachmentCount();
+      if (!isUploadInFlight() && (expectedCount == null || count >= expectedCount)) {
+        await sleep(400);
+        if (!isUploadInFlight()) {
+          return {
+            ok: true,
+            attachmentCount: attachmentCount(),
+            attachmentNames: listAttachmentNames(),
+            uploading: false,
+          };
+        }
+      }
+      await sleep(250);
+    }
+    return {
+      ok: false,
+      reason: "upload did not finish",
+      attachmentCount: attachmentCount(),
+      attachmentNames: listAttachmentNames(),
+      uploading: isUploadInFlight(),
+    };
+  }
+
+  function findNewChatControl() {
+    const nodes = [...document.querySelectorAll("a, button")];
+    return (
+      nodes.find((el) => {
+        const label = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("data-testid") || ""} ${el.textContent || ""}`;
+        return /new chat/i.test(label);
+      }) ||
+      document.querySelector('[data-testid="create-new-chat-button"]') ||
+      document.querySelector('a[href="/"]')
+    );
+  }
+
+  async function startFreshConversation() {
+    const before = conversationIdentity();
+    const control = findNewChatControl();
+    if (!control) {
+      return { ok: true, started: false, reason: "new chat control not found", ...before };
+    }
+    try {
+      control.click();
+    } catch (err) {
+      return { ok: false, started: false, reason: String(err?.message || err), ...before };
+    }
+    const start = Date.now();
+    while (Date.now() - start < 8000) {
+      await sleep(300);
+      const now = conversationIdentity();
+      const empty = attachmentCount() === 0;
+      if (empty && (now.conversationId !== before.conversationId || !/\/c\//.test(now.href))) {
+        return { ok: true, started: true, ...now };
+      }
+    }
+    return { ok: true, started: false, reason: "new chat did not settle", ...conversationIdentity() };
+  }
+
   function composerSnapshot(opts = {}) {
     const composer = findComposer();
     const text = composerText(composer);
@@ -1390,7 +1487,8 @@
     previousCount,
     timeoutMs = 10 * 60 * 1000,
     hardTimeoutMs = 15 * 60 * 1000,
-    expect = DEFAULT_EXPECT
+    expect = DEFAULT_EXPECT,
+    waitForComplete = false
   ) {
     const expectRes = (expect || []).map((src) => new RegExp(src, "i"));
     const looksComplete = (t) => expectRes.every((re) => re.test(t));
@@ -1414,7 +1512,7 @@
 
       // Answer lines are at the top of the reply: take them as soon as they
       // are complete instead of waiting for the rest of the reply to stream.
-      if (fresh) {
+      if (fresh && !waitForComplete) {
         const key = earlyAnswerKey(text);
         if (key && key === earlyKey) {
           if (now - earlySince >= EARLY_ANSWER_HOLD_MS) {
@@ -1654,6 +1752,8 @@
             hasForm: Boolean(findComposerForm()),
             hasFileInput: Boolean(findImageFileInput()),
             attachmentCount: attachmentCount(),
+            attachmentNames: listAttachmentNames(),
+            conversationId: conversationIdentity().conversationId,
             url: location.href,
             messageCount: getAssistantMessages().length,
             busy: Boolean(busy.busy),
@@ -1747,7 +1847,22 @@
           return {
             ok: true,
             ...composerSnapshot({ filename: payload?.filename || "task.zip" }),
+            attachmentNames: listAttachmentNames(),
+            conversationId: conversationIdentity().conversationId,
             hasComposer: Boolean(findComposer()),
+          };
+        case "CHATGPT_CONVERSATION":
+          return { ok: true, ...conversationIdentity() };
+        case "CHATGPT_NEW_CHAT":
+          return startFreshConversation();
+        case "CHATGPT_WAIT_UPLOADS":
+          return waitForUploadsSettled(payload?.expectedCount, payload?.timeoutMs);
+        case "CHATGPT_ATTACHMENT_LIST":
+          return {
+            ok: true,
+            attachmentCount: attachmentCount(),
+            attachmentNames: listAttachmentNames(),
+            uploading: isUploadInFlight(),
           };
         case "CHATGPT_SEND":
           return sendMessage();
@@ -1756,7 +1871,8 @@
             payload?.previousCount ?? getAssistantMessages().length,
             payload?.timeoutMs,
             payload?.hardTimeoutMs,
-            payload?.expect
+            payload?.expect,
+            Boolean(payload?.waitForComplete)
           );
         case "CHATGPT_PREPARE_AND_SEND":
           return prepareAndSend(payload || {});

@@ -70,6 +70,28 @@
         </div>
       </div>
 
+      <div class="control-group" role="radiogroup" aria-label="Workflow">
+        <span class="control-label">Flow</span>
+        <div class="seg">
+          <label class="seg-item" title="Two-turn direct images (recommended)">
+            <input type="radio" name="workflow" value="two_turn_direct_images" />
+            <span>Two-turn</span>
+          </label>
+          <label class="seg-item" title="Existing single-turn ZIP/files/links">
+            <input type="radio" name="workflow" value="legacy" />
+            <span>Legacy</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <span class="control-label">Fallback</span>
+        <label class="seg-item fallback-toggle" title="Allow a logged single-turn fallback when two turns are impractical">
+          <input type="checkbox" id="allowLegacyFallback" />
+          <span>Allow logged legacy fallback</span>
+        </label>
+      </div>
+
       <div class="control-group" role="radiogroup" aria-label="Image input">
         <span class="control-label">Images</span>
         <div class="seg">

@@ -8,6 +8,12 @@ import {
   IMAGE_INPUT,
   DEFAULT_IMAGE_INPUT,
   IMAGE_INPUT_LABELS,
+  WORKFLOW,
+  DEFAULT_WORKFLOW,
+  WORKFLOW_LABELS,
+  STORAGE_VISUAL_TASKS,
+  STORAGE_VISUAL_ACTIVE,
+  TWO_TURN_MIN_REMAINING_MS,
   GITHUB_OWNER,
   GITHUB_REPO,
   GITHUB_BRANCH,
@@ -52,11 +58,26 @@ import {
   formatTaskLabel,
   normalizePrompt,
 } from "../shared/history.js";
+import { runTwoTurnEvaluation, shouldFallbackToLegacy } from "../shared/visual-workflow.js";
+import { buildTaskFingerprint } from "../shared/visual-fingerprint.js";
+import { base64ToBytes as visualBase64ToBytes } from "../shared/visual-bytes.js";
+import { TASK_STATES } from "../shared/visual-state.js";
+import {
+  resolveStage,
+  isAggregateExamResult,
+  isRepeatedBanner,
+  rememberBanner,
+  recordDecision,
+  classifyPostSubmit,
+} from "../shared/visual-feedback.js";
+import { sha256Hex } from "../shared/visual-bytes.js";
 
 const state = {
   mode: DEFAULT_MODE,
   taskType: DEFAULT_TASK_TYPE,
   imageInput: DEFAULT_IMAGE_INPUT,
+  workflow: DEFAULT_WORKFLOW,
+  allowLegacyFallback: true,
   githubToken: "",
   running: false,
   phase: "idle",
@@ -65,6 +86,7 @@ const state = {
   maxTasks: MAX_TASKS_PER_HIT,
   logs: [],
   lastExtract: null,
+  activeVisualTask: null,
   lastReply: null,
   lastParse: null,
   pendingConfirm: null,
@@ -96,6 +118,9 @@ function publicState() {
     taskTypeLabel: TASK_TYPE_LABELS[state.taskType] || state.taskType,
     imageInput: state.imageInput,
     imageInputLabel: IMAGE_INPUT_LABELS[state.imageInput] || state.imageInput,
+    workflow: state.workflow,
+    workflowLabel: WORKFLOW_LABELS[state.workflow] || state.workflow,
+    allowLegacyFallback: state.allowLegacyFallback !== false,
     running: state.running,
     phase: state.phase,
     status: state.status,
@@ -292,6 +317,8 @@ async function loadPersisted() {
     "mode",
     "taskType",
     "imageInput",
+    "workflow",
+    "allowLegacyFallback",
     STORAGE_GITHUB_TOKEN,
   ]);
   if (data.mode && Object.values(MODES).includes(data.mode)) {
@@ -302,6 +329,12 @@ async function loadPersisted() {
   }
   if (data.imageInput && Object.values(IMAGE_INPUT).includes(data.imageInput)) {
     state.imageInput = data.imageInput;
+  }
+  if (data.workflow && Object.values(WORKFLOW).includes(data.workflow)) {
+    state.workflow = data.workflow;
+  }
+  if (typeof data.allowLegacyFallback === "boolean") {
+    state.allowLegacyFallback = data.allowLegacyFallback;
   }
   state.githubToken = String(
     data[STORAGE_GITHUB_TOKEN] || GITHUB_TOKEN || ""
@@ -2498,14 +2531,24 @@ function stageFromPageStatus(page) {
 }
 
 function rememberBatchStage(page) {
-  const detected = stageFromPageStatus(page);
+  const resolved = resolveStage({
+    previousStage: state.batchStage,
+    page,
+    fingerprintChanged: false,
+    feedbackPresent: Boolean(page?.feedback && page.feedback.kind && page.feedback.kind !== "none"),
+  });
+  if (resolved.unresolved && resolved.reason) {
+    log(resolved.reason, "warn");
+    return state.batchStage;
+  }
+  const detected = resolved.stage || stageFromPageStatus(page);
   if (detected) {
     if (detected !== state.batchStage) {
       log(`Batch stage: ${state.batchStage} → ${detected}`);
     }
     state.batchStage = detected;
   }
-  return state.batchStage || "Live";
+  return state.batchStage || detected || null;
 }
 
 async function historyContextFromPage(annId, { preferStage = null } = {}) {
@@ -2748,6 +2791,7 @@ async function discardAndAdvanceToNextTask(annId, reason, detail = {}) {
     detail.expectedFingerprint ||
     `stale-${Date.now()}`;
   log(`Stale/expired task (${reason}): not submitting — advance to next live pair`, "warn");
+  await clearSavedVisualTask("task change");
   setPhase("stale_recover", "Task expired/changed — clicking OK if needed, waiting…");
   await showTabForPhase("stale_recover");
 
@@ -2803,6 +2847,414 @@ async function probeAnnotationStillCurrent(annId, expectedFingerprint) {
     };
   }
   return { ok: true, page, fingerprint: page?.fingerprint };
+}
+
+async function loadVisualTaskStates() {
+  const data = await chrome.storage.local.get(STORAGE_VISUAL_TASKS);
+  return data[STORAGE_VISUAL_TASKS] && typeof data[STORAGE_VISUAL_TASKS] === "object"
+    ? data[STORAGE_VISUAL_TASKS]
+    : {};
+}
+
+async function saveVisualTaskRecord(record) {
+  if (!record?.fingerprint) return;
+  const all = await loadVisualTaskStates();
+  all[record.fingerprint] = record;
+  const keys = Object.keys(all);
+  if (keys.length > 80) {
+    keys
+      .sort((a, b) => (all[a]?.timestamps?.created || 0) - (all[b]?.timestamps?.created || 0))
+      .slice(0, keys.length - 80)
+      .forEach((key) => delete all[key]);
+  }
+  await chrome.storage.local.set({ [STORAGE_VISUAL_TASKS]: all });
+}
+
+async function loadVisualTaskRecord(fingerprint) {
+  const all = await loadVisualTaskStates();
+  return all[fingerprint] || null;
+}
+
+async function clearSavedVisualTask(reason = "task finished") {
+  const active = state.activeVisualTask;
+  state.activeVisualTask = null;
+  state.lastExtract = null;
+  if (active?.fingerprint) {
+    const all = await loadVisualTaskStates();
+    delete all[active.fingerprint];
+    await chrome.storage.local.set({ [STORAGE_VISUAL_TASKS]: all });
+  }
+  await chrome.storage.local.remove(STORAGE_VISUAL_ACTIVE);
+  if (active) {
+    log(`Cleared saved images and prompt after ${reason}${active.taskNumber ? ` (task ${active.taskNumber})` : ""}`);
+  }
+}
+
+async function rememberActiveVisualTask(capture, fingerprint = "") {
+  if (
+    state.activeVisualTask?.taskNumber &&
+    capture.taskNumber &&
+    state.activeVisualTask.taskNumber !== capture.taskNumber
+  ) {
+    await clearSavedVisualTask("a different task number appeared");
+  }
+  state.activeVisualTask = {
+    taskNumber: capture.taskNumber || "",
+    fingerprint,
+    originalPrompt: capture.originalPrompt || "",
+    translation: capture.translation || "",
+    hints: capture.hints || [],
+    imageA: capture.imageA,
+    imageB: capture.imageB,
+    references: capture.references || [],
+  };
+  await chrome.storage.local.set({
+    [STORAGE_VISUAL_ACTIVE]: {
+      taskNumber: state.activeVisualTask.taskNumber,
+      fingerprint,
+      savedAt: Date.now(),
+    },
+  });
+  log(`Saved image pair and prompt for task ${capture.taskNumber || "unnumbered"}`);
+}
+
+async function materializeCapturedImage(part, filenameFallback) {
+  if (part?.ok && part.base64) {
+    return {
+      ok: true,
+      base64: part.base64,
+      mime: part.mime || "image/png",
+      filename: part.filename || filenameFallback,
+      bytes: visualBase64ToBytes(part.base64),
+      width: part.width ?? part.naturalWidth ?? null,
+      height: part.height ?? part.naturalHeight ?? null,
+      converted: Boolean(part.converted),
+      alt: part.alt || "",
+      elementId: part.elementId || "",
+      role: part.role || "",
+      naturalWidth: part.naturalWidth ?? part.width ?? null,
+      naturalHeight: part.naturalHeight ?? part.height ?? null,
+    };
+  }
+  if (part?.needsRemoteFetch && part.src) {
+    const remote = await fetchImageAsBase64(part.src, part.pageUrl);
+    return {
+      ok: true,
+      base64: remote.base64,
+      mime: remote.mime || "image/png",
+      filename: filenameFallback,
+      bytes: visualBase64ToBytes(remote.base64),
+      width: part.width ?? null,
+      height: part.height ?? null,
+      converted: false,
+      alt: part.alt || "",
+      elementId: part.elementId || "",
+      role: part.role || "",
+    };
+  }
+  return { ok: false, reason: part?.reason || `original bytes unavailable for ${filenameFallback}` };
+}
+
+async function captureVisualForTwoTurn(annId) {
+  const captured = await sendToTab(annId, "ANNOTATION_CAPTURE_VISUAL", undefined, {
+    retries: 2,
+    timeoutMs: 90000,
+    injectTimeoutMs: 4000,
+  });
+  if (!captured?.ok) throw new Error(captured?.reason || "visual capture failed");
+
+  const imageA = await materializeCapturedImage(captured.imageA, "image-A.png");
+  const imageB = await materializeCapturedImage(captured.imageB, "image-B.png");
+  if (!imageA.ok || !imageB.ok) {
+    throw new Error(imageA.reason || imageB.reason || "missing original candidate bytes");
+  }
+  if (imageA.converted || imageB.converted) {
+    throw new Error("candidate capture converted original bytes — blocked");
+  }
+
+  const references = [];
+  for (let i = 0; i < (captured.references || []).length; i++) {
+    const ref = await materializeCapturedImage(captured.references[i], `reference-${i + 1}.png`);
+    if (!ref.ok) throw new Error(ref.reason || `missing reference ${i + 1}`);
+    references.push(ref);
+  }
+
+  return {
+    ...captured,
+    imageA,
+    imageB,
+    references,
+    stage: captured.stage || state.batchStage || null,
+  };
+}
+
+async function sendVisualTurn(gptId, { turn, text, attachments, expectedCount }) {
+  await ensureChatgptIdleForPaste(gptId, { label: `turn ${turn} attach` });
+  const clear = await sendToTab(gptId, "CHATGPT_CLEAR_COMPOSER", undefined, {
+    retries: 2,
+    timeoutMs: 30000,
+    injectTimeoutMs: 15000,
+  });
+  if (!clear?.ok) return { ok: false, reason: clear?.reason || "failed to clear ChatGPT composer" };
+
+  for (let i = 0; i < attachments.length; i++) {
+    assertRunning();
+    const img = attachments[i];
+    if ((img.base64 || "").length > IMAGE_MAX_BASE64_CHARS) {
+      return {
+        ok: false,
+        reason: `${img.filename} exceeds the message size limit and cannot be compressed for two-turn transmission`,
+      };
+    }
+    setPhase("paste", `Attaching ${img.filename} (${i + 1}/${attachments.length})…`);
+    let result = await sendToTab(
+      gptId,
+      "CHATGPT_ATTACH_IMAGE",
+      {
+        base64: img.base64,
+        mime: img.mime || "image/png",
+        filename: img.filename,
+      },
+      { retries: 1, retryDelayMs: 1000, timeoutMs: 90000, injectTimeoutMs: 15000 }
+    );
+    if (!result?.ok) {
+      try {
+        const snap = await sendToTab(gptId, "CHATGPT_COMPOSER_SNAPSHOT", undefined, {
+          retries: 1,
+          timeoutMs: 8000,
+          injectTimeoutMs: 6000,
+        }).catch(() => null);
+        result = await attachImageViaMainWorld(gptId, img, snap?.attachmentCount ?? i);
+      } catch (err) {
+        result = { ok: false, reason: String(err?.message || err) };
+      }
+    }
+    if (!result?.ok) {
+      return { ok: false, reason: result?.reason || `failed attaching ${img.filename}` };
+    }
+    if (i < attachments.length - 1) await sleep(PASTE_GAP_MS);
+  }
+
+  if (attachments.length) {
+    const settled = await sendToTab(
+      gptId,
+      "CHATGPT_WAIT_UPLOADS",
+      { expectedCount: expectedCount ?? attachments.length, timeoutMs: 45000 },
+      { retries: 1, timeoutMs: 60000, injectTimeoutMs: 10000 }
+    );
+    if (!settled?.ok) {
+      return { ok: false, reason: settled?.reason || "upload did not finish" };
+    }
+    if ((settled.attachmentCount ?? 0) !== attachments.length) {
+      return {
+        ok: false,
+        reason: `attachment count ${settled.attachmentCount} does not match expected ${attachments.length}`,
+      };
+    }
+  }
+
+  const inserted = await sendToTab(
+    gptId,
+    "CHATGPT_INSERT_TEXT",
+    { prompt: text },
+    { retries: 2, timeoutMs: 60000, injectTimeoutMs: 15000 }
+  );
+  if (!inserted?.ok) return { ok: false, reason: inserted?.reason || "failed to insert turn text" };
+
+  if (state.mode === MODES.STEP) {
+    setPhase("confirm_paste", `Confirm Turn ${turn} paste, then Continue (or Retry).`);
+    const action = await waitForConfirm("paste", {
+      promptPreview: text.slice(0, 240),
+      imageCount: attachments.length,
+      workflow: state.workflow,
+      turn,
+    });
+    if (action === "retry") return { ok: false, reason: "retry requested", retry: true };
+    if (action === "stop") throw new Error("Stopped by user");
+  }
+
+  const before = await sendToTab(gptId, "CHATGPT_MESSAGE_COUNT", undefined, {
+    timeoutMs: 15000,
+    injectTimeoutMs: 20000,
+  });
+  setPhase("send", `Sending Turn ${turn}…`);
+  const sent = await sendToTab(gptId, "CHATGPT_SEND", undefined, {
+    timeoutMs: 30000,
+    injectTimeoutMs: 20000,
+  });
+  if (!sent?.ok) return { ok: false, reason: sent?.reason || "send failed" };
+
+  const conv = await sendToTab(gptId, "CHATGPT_CONVERSATION", undefined, {
+    retries: 1,
+    timeoutMs: 8000,
+    injectTimeoutMs: 8000,
+  }).catch(() => null);
+  const names = await sendToTab(gptId, "CHATGPT_ATTACHMENT_LIST", undefined, {
+    retries: 1,
+    timeoutMs: 8000,
+    injectTimeoutMs: 8000,
+  }).catch(() => null);
+
+  return {
+    ok: true,
+    previousCount: before?.messageCount ?? 0,
+    conversationId: conv?.conversationId || null,
+    attachmentCount: expectedCount ?? attachments.length,
+    attachmentNames: names?.attachmentNames || [],
+    messageId: `${turn}-${Date.now()}`,
+  };
+}
+
+async function waitVisualTurn(gptId, turn, previousCount) {
+  setPhase("wait_reply", `Waiting for Turn ${turn} evaluation…`);
+  const expect =
+    turn === 1
+      ? ["Step\\s*1\\s*Winner|Safety\\s*:"]
+      : ["Final\\s*Decision|Winner\\s*:"];
+  const reply = await sendToTab(
+    gptId,
+    "CHATGPT_WAIT_REPLY",
+    {
+      previousCount: previousCount ?? 0,
+      timeoutMs: CHAT_REPLY_TIMEOUT_MS,
+      hardTimeoutMs: CHAT_REPLY_HARD_TIMEOUT_MS,
+      expect,
+      waitForComplete: true,
+    },
+    {
+      retries: 1,
+      timeoutMs: Math.max(CHAT_REPLY_HARD_TIMEOUT_MS + 15000, 120000),
+      injectTimeoutMs: 20000,
+    }
+  );
+  return reply;
+}
+
+let lastVisualPreviousCount = 0;
+
+async function evaluateVisualTwoTurn(annId, gptId, extract) {
+  const captured = await captureVisualForTwoTurn(annId);
+  await rememberActiveVisualTask(captured);
+  const capture = {
+    ...captured,
+    originalPrompt: state.activeVisualTask.originalPrompt,
+    translation: state.activeVisualTask.translation,
+    hints: state.activeVisualTask.hints,
+    imageA: state.activeVisualTask.imageA,
+    imageB: state.activeVisualTask.imageB,
+    references: state.activeVisualTask.references,
+    taskNumber: state.activeVisualTask.taskNumber,
+  };
+  state.lastExtract = {
+    ...extract,
+    prompt: capture.rawPrompt || extract.prompt,
+    visualCapture: {
+      originalPrompt: capture.originalPrompt,
+      translation: capture.translation,
+      stage: capture.stage,
+      taskId: capture.taskId,
+      taskNumber: capture.taskNumber,
+    },
+  };
+
+  const ping = await sendToTab(gptId, "CHATGPT_PING", undefined, {
+    retries: 1,
+    timeoutMs: 8000,
+    injectTimeoutMs: 8000,
+  }).catch(() => null);
+  const timer = await sendToTab(annId, "ANNOTATION_TIMER", undefined, {
+    retries: 1,
+    timeoutMs: 8000,
+    injectTimeoutMs: 8000,
+  }).catch(() => null);
+
+  const fallback = shouldFallbackToLegacy({
+    remainingMs: timer?.remainingMs,
+    remainingKnown: timer?.remainingKnown !== false && timer?.remainingMs != null,
+    attachmentSupported: ping?.hasFileInput !== false,
+    imageInput: state.imageInput,
+    allowLegacyFallback: state.allowLegacyFallback !== false,
+  });
+  if (fallback.blocked) {
+    throw new Error(`${fallback.reason} — enable logged legacy fallback or switch workflow`);
+  }
+  if (fallback.fallback) {
+    log(
+      `Legacy single-turn fallback: ${fallback.reason}. This path is not prompt-blind.`,
+      "warn"
+    );
+    return { fallback: true, reason: fallback.reason, promptBlind: false };
+  }
+
+  let conversationStarted = false;
+  const adapter = {
+    log,
+    persist: saveVisualTaskRecord,
+    load: loadVisualTaskRecord,
+    cancelled: () => state.stopRequested,
+    currentTaskNumber: async () => {
+      const page = await sendToTab(annId, "ANNOTATION_PAGE_STATUS", undefined, {
+        retries: 1,
+        timeoutMs: 8000,
+        injectTimeoutMs: 8000,
+      }).catch(() => null);
+      return page?.taskNumber || "";
+    },
+    currentFingerprint: async () => {
+      const again = await captureVisualForTwoTurn(annId);
+      const id = await buildTaskFingerprint({
+        taskId: [again.taskNumber || "", again.taskId || ""].filter(Boolean).join("|"),
+        imageA: again.imageA,
+        imageB: again.imageB,
+        prompt: again.originalPrompt || "",
+        references: again.references || [],
+      });
+      return id.fingerprint;
+    },
+    currentConversationId: async () => {
+      const conv = await sendToTab(gptId, "CHATGPT_CONVERSATION", undefined, {
+        retries: 1,
+        timeoutMs: 8000,
+        injectTimeoutMs: 8000,
+      }).catch(() => null);
+      return conv?.conversationId || null;
+    },
+    ensureConversation: async (record) => {
+      if (record?.conversationId) {
+        const now = await adapter.currentConversationId();
+        if (now && now !== record.conversationId && record.state !== TASK_STATES.CAPTURED) {
+          return { conversationId: now };
+        }
+        return { conversationId: record.conversationId };
+      }
+      if (!conversationStarted && (!record || record.state === TASK_STATES.CAPTURED)) {
+        const fresh = await sendToTab(gptId, "CHATGPT_NEW_CHAT", undefined, {
+          retries: 1,
+          timeoutMs: 15000,
+          injectTimeoutMs: 8000,
+        }).catch(() => null);
+        conversationStarted = true;
+        if (fresh?.started) log("Started a fresh ChatGPT conversation for this task");
+        else log("Fresh chat unavailable — isolating this task in the current conversation");
+        return { conversationId: fresh?.conversationId || (await adapter.currentConversationId()) };
+      }
+      return { conversationId: await adapter.currentConversationId() };
+    },
+    sendTurn: async (payload) => {
+      const sent = await sendVisualTurn(gptId, payload);
+      lastVisualPreviousCount = sent?.previousCount ?? 0;
+      return sent;
+    },
+    waitTurn: async ({ turn }) => waitVisualTurn(gptId, turn, lastVisualPreviousCount),
+  };
+
+  const result = await runTwoTurnEvaluation(adapter, capture);
+  if (result?.fingerprint && state.activeVisualTask) {
+    state.activeVisualTask.fingerprint = result.fingerprint;
+  }
+  if (result?.retry) return evaluateVisualTwoTurn(annId, gptId, extract);
+  if (!result?.ok) await clearSavedVisualTask("evaluation stopped");
+  return result;
 }
 
 async function runOneTask({ preserveParseAttempts = false } = {}) {
@@ -2934,11 +3386,40 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
     `Extracted prompt (${extract.prompt.length} chars), refs=${extract.references.length}, type=${state.taskType}, images=${IMAGE_INPUT_LABELS[state.imageInput] || state.imageInput}`
   );
 
+  let visualEval = null;
+  if (state.taskType === TASK_TYPES.VISUAL && state.workflow === WORKFLOW.TWO_TURN) {
+    setPhase("fetch_images", "Capturing original candidate bytes for two-turn evaluation…");
+    visualEval = await evaluateVisualTwoTurn(annId, gptId, extract);
+    if (visualEval?.fallback) {
+      visualEval = null;
+    } else if (!visualEval?.ok) {
+      const reason = visualEval?.reason || "two-turn evaluation failed";
+      log(reason, "warn");
+      if (state.mode === MODES.STEP || visualEval?.needsReconciliation) {
+        setPhase("confirm_retry_parse", `${reason}. Retry or Stop to reconcile.`);
+        const action = await waitForConfirm("parse_fail", { reason });
+        if (action === "retry") return runOneTask();
+      }
+      throw new Error(reason);
+    } else if (visualEval.choice !== "A" && visualEval.choice !== "B") {
+      throw new Error("two-turn evaluation produced no final Image 1 or Image 2 winner");
+    } else {
+      log(
+        visualEval.safetyGate
+          ? `Safety gate recorded → ${visualEval.choice === "B" ? "Image 2" : "Image 1"}`
+          : `Final evaluation recorded → ${visualEval.choice === "B" ? "Image 2" : "Image 1"}`
+      );
+    }
+  }
+
   const useLinks = state.imageInput === IMAGE_INPUT.LINKS;
   const useZip = state.imageInput === IMAGE_INPUT.ZIP;
   let images = [];
   let linkItems = [];
   let zipFile = null;
+  let reply = null;
+
+  if (!visualEval) {
 
   assertRunning();
   if (useLinks) {
@@ -3093,7 +3574,7 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
   if (!sent?.ok) throw new Error(sent?.reason || "send failed");
 
   setPhase("wait_reply", "Waiting for ChatGPT (thinking/streaming)…");
-  let reply = await sendToTab(
+  reply = await sendToTab(
     gptId,
     "CHATGPT_WAIT_REPLY",
     {
@@ -3263,8 +3744,24 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
         : "")
   );
 
-  let parsed = parseEvaluationReply(reply.text);
+  }
+
+  let parsed = visualEval
+    ? {
+        ok: true,
+        choice: visualEval.choice,
+        tie: false,
+        confidence: visualEval.confidence || null,
+        confidenceNote: visualEval.safetyGate ? "Safety Gate" : null,
+        raw: visualEval.parsed?.raw || "",
+        winnerLabel: visualEval.parsed?.winnerLabel || null,
+        twoTurn: true,
+      }
+    : parseEvaluationReply(reply.text);
   state.lastParse = parsed;
+  if (visualEval) {
+    state.lastReply = visualEval.parsed?.raw || "";
+  }
 
   if (!parsed.ok) {
     const preview = String(reply.text || "")
@@ -3569,6 +4066,7 @@ async function runOneTask({ preserveParseAttempts = false } = {}) {
   log(
     `Submitted via ${sub.method || "submit-button"} (verified same task as ChatGPT answer)`
   );
+  await clearSavedVisualTask("submit");
 
   return handleAfterSubmit({
     annId,
@@ -3913,6 +4411,8 @@ async function resolveHistoryFields(annId, historySnap, fpBefore, preferStage = 
   };
 }
 
+const seenFeedbackBanners = new Set();
+
 async function handleAfterSubmit({
   annId,
   gptId,
@@ -3937,6 +4437,20 @@ async function handleAfterSubmit({
     },
     { retries: 2, timeoutMs: 55000, injectTimeoutMs: 15000 }
   );
+
+  if (feedback?.text && isAggregateExamResult(feedback.text)) {
+    log("Aggregate exam result received — not recording an individual correctness label");
+    return { skipped: false, hitComplete: false, aggregateExam: true };
+  }
+
+  const bannerKey = `${fpBefore}|${feedback?.kind || ""}|${String(feedback?.text || "").trim()}`;
+  if (feedback?.text && seenFeedbackBanners.has(bannerKey)) {
+    log("Repeated feedback banner ignored for this task");
+    if (feedback?.kind === "correct" || feedback?.hasNextTask) {
+      return { skipped: false, hitComplete: false, duplicateFeedback: true };
+    }
+  }
+  if (feedback?.text) seenFeedbackBanners.add(bannerKey);
 
   if (feedback?.kind === "expired") {
     log("Task expired after submit — waiting for next pair", "warn");
@@ -3971,10 +4485,21 @@ async function handleAfterSubmit({
   }
 
   if (feedback?.kind === "advanced" && knownTrainExam) {
-    log(
-      `Fingerprint changed during ${state.batchStage} without a feedback banner — waiting for training feedback instead of recording Live`,
-      "warn"
-    );
+    const warning = `Fingerprint changed during ${state.batchStage} without a feedback banner`;
+    log(`${warning} — unresolved until site evidence or operator reconciliation`, "warn");
+    if (state.batchStage === "Exam") {
+      const classified = classifyPostSubmit({
+        stage: "Exam",
+        fingerprintChanged: true,
+        feedbackKind: feedback?.kind,
+        feedbackText: feedback?.text,
+      });
+      if (classified.action === "unresolved_exam_fingerprint") {
+        throw new Error(
+          `${classified.reason}. State is unresolved; do not relabel as Live or attach feedback to another task.`
+        );
+      }
+    }
     const again = await sendToTab(
       annId,
       "ANNOTATION_WAIT_FEEDBACK",
@@ -3988,22 +4513,14 @@ async function handleAfterSubmit({
     ).catch(() => null);
     if (again?.kind === "correct" || again?.kind === "wrong" || again?.hasNextTask) {
       feedback = again;
-    } else {
-      // Still no banner — record under the known training/exam stage, not Live.
-      const fields = await resolveHistoryFields(
-        annId,
-        historySnap,
-        fpBefore,
-        state.batchStage
+    } else if (state.batchStage === "Exam") {
+      throw new Error(
+        "Fingerprint changed during Exam without a feedback banner. State is unresolved; do not relabel as Live or attach feedback to another task."
       );
-      const { winner, confidence } = historyWinnerConfidence(submittedChoice);
-      await recordTaskHistory({
-        ...fields,
-        winner,
-        confidence,
-        feedback: "none",
-      });
-      return { skipped: false, hitComplete: false };
+    } else {
+      throw new Error(
+        `Fingerprint changed during ${state.batchStage} without a feedback banner. State is unresolved and needs site evidence or operator reconciliation.`
+      );
     }
   }
 
@@ -4165,6 +4682,7 @@ async function handleAfterSubmit({
     }
     if (!sub2?.ok) throw new Error(sub2?.reason || "retry submit failed");
     log("Resubmitted after wrong training feedback");
+    await clearSavedVisualTask("submit");
 
     return handleAfterSubmit({
       annId,
@@ -4307,6 +4825,28 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           state.taskType = payload.taskType;
           await chrome.storage.local.set({ taskType: state.taskType });
           log(`Task type set to ${TASK_TYPE_LABELS[state.taskType] || state.taskType}`);
+          emit();
+        }
+        return publicState();
+      }
+      case MSG.SET_WORKFLOW: {
+        if (!state.running && Object.values(WORKFLOW).includes(payload?.workflow)) {
+          state.workflow = payload.workflow;
+          await chrome.storage.local.set({ workflow: state.workflow });
+          log(`Workflow set to ${WORKFLOW_LABELS[state.workflow] || state.workflow}`);
+          emit();
+        }
+        return publicState();
+      }
+      case MSG.SET_LEGACY_FALLBACK: {
+        if (!state.running) {
+          state.allowLegacyFallback = Boolean(payload?.allowLegacyFallback);
+          await chrome.storage.local.set({ allowLegacyFallback: state.allowLegacyFallback });
+          log(
+            state.allowLegacyFallback
+              ? "Logged single-turn fallback enabled"
+              : "Logged single-turn fallback disabled"
+          );
           emit();
         }
         return publicState();

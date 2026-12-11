@@ -1,7 +1,7 @@
 (() => {
   // Re-bind on each extension build so executeScript after "Reload extension"
   // replaces the old message handler (previously a boolean guard left stale logic).
-  const BUILD = "0.2.79";
+  const BUILD = "0.2.84";
   if (window.__mindriftAnnotationBuild === BUILD) return;
   window.__mindriftAnnotationBuild = BUILD;
   window.__mindriftAnnotationInjected = true;
@@ -682,6 +682,188 @@
       waitedMs: Date.now() - start,
       reason: "image/prompt load timeout",
       ...finalStatus,
+    };
+  }
+
+  function readTaskNumber() {
+    const progress = detectTaskProgress();
+    // "You have completed 1/53 training tasks" means the current task is 2/53.
+    if (progress?.completed != null && progress?.total != null) {
+      const current = Math.min(Number(progress.total), Number(progress.completed) + 1);
+      return `${current}/${progress.total}`;
+    }
+    const bodyText = document.body?.innerText || "";
+    const header = bodyText.match(
+      /(?:You have completed|Tasks Completed in this HIT:)\s*(\d+)\s*\/\s*(\d+)/i
+    );
+    if (header) {
+      const completed = Number(header[1]);
+      const total = Number(header[2]);
+      return `${Math.min(total, completed + 1)}/${total}`;
+    }
+    return "";
+  }
+
+  function readTaskIdentifier() {
+    const attrs = ["data-task-id", "data-sample-id", "data-item-id", "data-task"];
+    for (const attr of attrs) {
+      const el = document.querySelector(`[${attr}]`);
+      const value = el?.getAttribute(attr);
+      if (value) return String(value).trim();
+    }
+    const named = document.querySelector(
+      'input[name="task_id"], input[name="sample_id"], input[name="item_id"], input[name="taskId"]'
+    );
+    if (named?.value) return String(named.value).trim();
+    try {
+      const params = new URLSearchParams(location.search);
+      for (const key of ["taskId", "task_id", "sampleId", "sample_id", "itemId", "item_id"]) {
+        const value = params.get(key);
+        if (value) return value;
+      }
+    } catch {
+      // ignore
+    }
+    return "";
+  }
+
+  function splitVisiblePrompt(raw) {
+    const text = String(raw ?? "");
+    const transMatch = text.match(/TRANSLATION\s*:\s*/i);
+    const origMatch = text.match(/ORIGINAL\s*:\s*/i);
+    if (!transMatch && !origMatch) {
+      return { originalPrompt: text, translation: "", raw: text };
+    }
+    const sliceAfter = (match, otherMatch) => {
+      const start = match.index + match[0].length;
+      let end = text.length;
+      if (otherMatch && otherMatch.index > match.index) end = otherMatch.index;
+      let section = text.slice(start, end);
+      if (section.startsWith("\r\n")) section = section.slice(2);
+      else if (section.startsWith("\n")) section = section.slice(1);
+      if (otherMatch && otherMatch.index > match.index) section = section.replace(/\r?\n$/, "");
+      return section;
+    };
+    return {
+      originalPrompt: origMatch ? sliceAfter(origMatch, transMatch) : text,
+      translation: transMatch ? sliceAfter(transMatch, origMatch) : "",
+      raw: text,
+    };
+  }
+
+  function candidateMeta(img, role) {
+    return {
+      role,
+      alt: img?.getAttribute?.("alt") || "",
+      elementId: img?.id || "",
+      naturalWidth: img?.naturalWidth || null,
+      naturalHeight: img?.naturalHeight || null,
+      src: img?.currentSrc || img?.src || "",
+    };
+  }
+
+  async function captureOriginalBytes(img) {
+    const src = img?.currentSrc || img?.src || "";
+    if (!src) return { ok: false, reason: "empty src" };
+    const width = img.naturalWidth || null;
+    const height = img.naturalHeight || null;
+
+    if (src.startsWith("data:")) {
+      const parts = dataUrlToParts(src);
+      if (!parts) return { ok: false, reason: "bad data url" };
+      return {
+        ok: true,
+        ...parts,
+        width,
+        height,
+        method: "data-url",
+        converted: false,
+        src: src.slice(0, 64),
+      };
+    }
+
+    if (/^(https?:|blob:)/i.test(src)) {
+      try {
+        const parts = await fetchSrcAsParts(src);
+        return {
+          ok: true,
+          ...parts,
+          width,
+          height,
+          method: "page-fetch",
+          converted: false,
+          src,
+        };
+      } catch (err) {
+        if (/^https?:/i.test(src)) {
+          return {
+            ok: false,
+            needsRemoteFetch: true,
+            src,
+            width,
+            height,
+            reason: String(err?.message || err),
+          };
+        }
+        return { ok: false, reason: String(err?.message || err), src };
+      }
+    }
+
+    return { ok: false, reason: "original bytes unavailable", src };
+  }
+
+  function stageLabelNow() {
+    if (isTrainingPage()) return "Training";
+    if (isExamPage()) return "Exam";
+    const progress = detectTaskProgress();
+    if (progress?.phase === "hit") return "Live";
+    return null;
+  }
+
+  async function captureVisualTask() {
+    if (!isAnnotationPage()) return { ok: false, reason: "not an annotation page" };
+    const kind = detectTaskKind();
+    const rawPrompt = textOf(getPromptElement());
+    if (!rawPrompt) return { ok: false, reason: "prompt empty" };
+    const sections = splitVisiblePrompt(rawPrompt);
+    const hints = collectHintNotes();
+    const { imgA, imgB } = getGeneratedImageElements();
+    if (!imgA || !imgB) return { ok: false, reason: "missing generated images" };
+    if (imgA === imgB) return { ok: false, reason: "ambiguous candidate mapping: both labels point at one image" };
+
+    const metaA = candidateMeta(imgA, "image-A");
+    const metaB = candidateMeta(imgB, "image-B");
+    if (/generated image 2/i.test(metaA.alt) || metaA.elementId === "img-2") {
+      return { ok: false, reason: "swapped labels: image-A is not Image 1" };
+    }
+    if (/generated image 1/i.test(metaB.alt) || metaB.elementId === "img-1") {
+      return { ok: false, reason: "swapped labels: image-B is not Image 2" };
+    }
+
+    const refs = collectReferenceImages();
+    const imageA = await captureOriginalBytes(imgA);
+    const imageB = await captureOriginalBytes(imgB);
+    const references = [];
+    for (let i = 0; i < refs.length; i++) {
+      references.push(await captureOriginalBytes(refs[i]));
+    }
+
+    return {
+      ok: true,
+      taskKind: kind,
+      originalPrompt: sections.originalPrompt,
+      translation: sections.translation,
+      rawPrompt: sections.raw,
+      hints,
+      references,
+      imageA: { ...metaA, ...imageA },
+      imageB: { ...metaB, ...imageB },
+      stage: stageLabelNow(),
+      taskId: readTaskIdentifier(),
+      taskNumber: readTaskNumber(),
+      pageFingerprint: taskFingerprint(),
+      progress: detectTaskProgress(),
+      url: location.href,
     };
   }
 
@@ -2008,6 +2190,7 @@
       phase: progress?.phase || (training ? "training" : exam ? "exam" : "unknown"),
       feedback,
       fingerprint: annotation ? taskFingerprint() : null,
+      taskNumber: annotation ? readTaskNumber() : "",
       imagesPresent: Boolean(imgA && imgB),
       imagesLoaded: Boolean(imgReady(imgA) && imgReady(imgB)),
       referenceCount: collectReferenceImageUrls().length,
@@ -2069,6 +2252,8 @@
           return acceptInstructions();
         case "ANNOTATION_EXTRACT":
           return extractTask();
+        case "ANNOTATION_CAPTURE_VISUAL":
+          return captureVisualTask();
         case "ANNOTATION_WAIT_IMAGES":
           return waitForImagesLoaded(payload || {});
         case "ANNOTATION_SELECT":

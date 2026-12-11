@@ -131,11 +131,36 @@ export const SUBMIT_PACE_SAFETY_MS = 40 * 1000;
 export const SUBMIT_PACE_UNKNOWN_MIN_MS = 8 * 1000;
 export const SUBMIT_PACE_UNKNOWN_MAX_MS = 25 * 1000;
 
+/**
+ * Visual Excellence evaluation workflow.
+ * - two_turn_direct_images: prompt-blind Turn 1 (candidates only), then Turn 2
+ * - legacy: existing single-turn ZIP/files/links paste (not prompt-blind)
+ */
+export const WORKFLOW = {
+  TWO_TURN: "two_turn_direct_images",
+  LEGACY: "legacy",
+};
+
+export const DEFAULT_WORKFLOW = WORKFLOW.TWO_TURN;
+
+export const WORKFLOW_LABELS = {
+  [WORKFLOW.TWO_TURN]: "Two-turn direct images",
+  [WORKFLOW.LEGACY]: "Legacy single-turn",
+};
+
+/** Two ChatGPT turns need more remaining time than a single paste. */
+export const TWO_TURN_MIN_REMAINING_MS = 4 * 60 * 1000;
+
+export const STORAGE_VISUAL_TASKS = "visualTaskStates";
+export const STORAGE_VISUAL_ACTIVE = "visualTaskActive";
+
 export const MSG = {
   GET_STATE: "GET_STATE",
   SET_MODE: "SET_MODE",
   SET_TASK_TYPE: "SET_TASK_TYPE",
   SET_IMAGE_INPUT: "SET_IMAGE_INPUT",
+  SET_WORKFLOW: "SET_WORKFLOW",
+  SET_LEGACY_FALLBACK: "SET_LEGACY_FALLBACK",
   SET_COMPLETED: "SET_COMPLETED",
   PROBE_STATUS: "PROBE_STATUS",
   START: "START",
